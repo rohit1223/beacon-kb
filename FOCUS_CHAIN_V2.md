@@ -34,24 +34,24 @@
 ### Track 2: MCP and CLI (Epic 04 - depends: Epic 03 complete; parallel worktree)
 
 - [ ] 15. EPIC-04 TASK-04.1 [M | 4f | ~450 LOC] FastMCP server in-process with kb_search, kb_answer, kb_sync_status, kb_list_collections - depends: 03.4 [parallel-safe]
-- [ ] 16. EPIC-04 TASK-04.2 [S | 3f | ~250 LOC] MCP stdio mode and typed MCP error mapping - depends: 04.1
-- [ ] 17. EPIC-04 TASK-04.3 [M | 4f | ~450 LOC] Typer CLI: beacon serve, sync, search, ask - depends: 03.4 [parallel-safe]
+- [ ] 16. EPIC-04 TASK-04.2 [S | 4f | ~300 LOC] MCP stdio mode, typed MCP error mapping, and the agent quickstart - depends: 04.1
+- [ ] 17. EPIC-04 TASK-04.3 [M | 3f | ~450 LOC] Typer CLI: beacon serve, sync, search, ask - depends: 03.4 [parallel-safe]
 - [ ] 18. EPIC-04 TASK-04.4 [M | 4f | ~350 LOC] Model auto-detect UX, doctor diagnostics, and Ollama compose profile - depends: 04.3
   ↳ End of Epic 04 (branch PR: MCP and CLI)
 
 ### Track 3: Investigate (Epic 05 - depends: Epic 03 complete; parallel worktree; 05.3 joins Track 2 at 04.1)
 
-- [ ] 19. EPIC-05 TASK-05.1 [M | 5f | ~450 LOC] LangGraph graph skeleton, budget model, and SQLite checkpointing - depends: 03.4 [parallel-safe]
+- [ ] 19. EPIC-05 TASK-05.1 [M | 8f | ~500 LOC] LangGraph graph skeleton, budget model, and SQLite checkpointing - depends: 03.4 [parallel-safe]
 - [ ] 20. EPIC-05 TASK-05.2 [L | 6f | ~600 LOC] Plan, retrieve, grade, reflect, and synthesize nodes reusing retrieval and answer - depends: 05.1
-- [ ] 21. EPIC-05 TASK-05.3 [M | 5f | ~450 LOC] POST /investigate with SSE trace and the kb_investigate MCP tool - depends: 05.2, 04.1
+- [ ] 21. EPIC-05 TASK-05.3 [M | 6f | ~500 LOC] POST /investigate with SSE trace and the kb_investigate MCP tool (includes the pure-ASGI auth middleware rewrite) - depends: 05.2, 04.1
 - [ ] 22. EPIC-05 TASK-05.4 [M | 3f | ~300 LOC] Investigate budget-regression and cost-contract tests - depends: 05.2 [parallel-safe with 05.3]
   ↳ End of Epic 05 (branch PR: investigate loop)
 
 ### Track 4: Evaluation and Hardening (Epic 06 - depends: Epic 03 complete; parallel worktree)
 
-- [ ] 23. EPIC-06 TASK-06.1 [M | 5f | ~450 LOC] RAGAS golden-set gates in CI - depends: 03.4 [parallel-safe]
-- [ ] 24. EPIC-06 TASK-06.2 [M | 5f | ~450 LOC] OpenTelemetry tracing, structured logs, and per-request cost accounting - depends: 03.4 [parallel-safe]
-- [ ] 25. EPIC-06 TASK-06.3 [M | 8f | ~400 LOC] Load sanity, docs, and quickstarts - depends: 06.1, 06.2
+- [ ] 23. EPIC-06 TASK-06.1 [M | 6f | ~550 LOC] RAGAS golden-set gates and the CI pipeline (test, docker build, PDF model-cache, judge jobs) - depends: 03.4 [parallel-safe]
+- [ ] 24. EPIC-06 TASK-06.2 [L | 12f | ~650 LOC] Tracing, cost accounting, budget config (token_budget, max_input_tokens), and the rerank knob - depends: 03.4 [parallel-safe]
+- [ ] 25. EPIC-06 TASK-06.3 [L | 14f | ~850 LOC] Hardening debts (fingerprint_model_id, multi-source sync, fetch caching), load sanity, docs, and quickstarts - depends: 06.1, 06.2
   ↳ End of Epic 06 (branch PR: evaluation and hardening)
 
 ### Track 5: Connector Waves 2 and 3 (Epic 07 - depends: Epic 03 complete; interface from Epic 02; all tasks parallel-safe)
@@ -71,6 +71,6 @@
 
 ---
 
-*To resume: find the first [ ] or [~] item whose dependencies are all [x] and continue from there; Epics 01-03 tasks are detailed in IMPL_PLANS_V2.md, and Epics 04-08 tasks must be detailed just-in-time (same per-task format) before their epic starts.*
+*To resume: find the first [ ] or [~] item whose dependencies are all [x] and continue from there; Epics 01-06 tasks are detailed in IMPL_PLANS_V2.md, and Epics 07-08 tasks must be detailed just-in-time (same per-task format) before their epic starts.*
 *To work in parallel: within Epic 01, assign 01.2 and 01.3 separately after 01.1; within Epic 02, assign 02.2 and 02.3 separately after 02.1; after Epic 03, assign Tracks 2, 3, 4, and 5 to separate worktrees, holding TASK-05.3 until TASK-04.1 lands.*
 *Reference: EPICS_V2.md | IMPL_PLANS_V2.md | spec: docs/superpowers/specs/2026-07-23-beacon-industry-standard-rag-design.md*
