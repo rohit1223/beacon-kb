@@ -73,7 +73,7 @@ server = [
     "litellm>=1.50",
     "langgraph>=1.0",
     "typer>=0.12",
-    "fastmcp>=2.0",
+    "fastmcp>=3.4,<4",
     "httpx>=0.27",
 ]
 
@@ -156,6 +156,7 @@ ignore = [
 "src/beacon_kb/registry/groups.py" = ["S105"]  # S105 false-positive: TOKEN_COUNTERS is a group name string, not a password
 "src/beacon_kb/parsing/html.py" = ["ANN401"]  # Any is intentional for BeautifulSoup Tag/element params where bs4 is an optional deferred import
 "src/beacon/config.py" = ["ANN401"]  # Any is intentional in safe_dump for generic dict construction
+"src/beacon/server/mcp.py" = ["ANN401"]  # Any is intentional for the opaque app.state object and McpContext callable fields
 
 [tool.mypy]
 # No python_version pin: mypy checks against the running interpreter so the
