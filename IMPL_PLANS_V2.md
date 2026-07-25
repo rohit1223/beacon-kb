@@ -3,8 +3,8 @@
 *Source spec: docs/superpowers/specs/2026-07-23-beacon-industry-standard-rag-design.md*
 *Epics: EPICS_V2.md | Tracker: FOCUS_CHAIN_V2.md*
 
-> Plans cover: fully detailed tasks for Epic 01 Core Service and Storage, Epic 02 Ingestion Wave 1, and Epic 03 Retrieval and Grounded Answers.
-> Epics 04 through 08 appear at the task-list level and are detailed just-in-time before each epic starts.
+> Plans cover: fully detailed tasks for Epic 01 Core Service and Storage, Epic 02 Ingestion Wave 1, Epic 03 Retrieval and Grounded Answers, Epic 04 MCP and CLI, Epic 05 Investigate, and Epic 06 Evaluation and Hardening.
+> Epics 07 and 08 appear at the task-list level and are detailed just-in-time before each epic starts.
 
 ## Goal
 
@@ -1016,37 +1016,763 @@ python -m ruff check src/beacon
 
 ---
 
-## Epic 04: MCP and CLI (task list; detailed just-in-time before this epic starts)
+## Task 04.1: FastMCP server in-process with kb_search, kb_answer, kb_sync_status, kb_list_collections
 
-| Task | Title | Scope (one line) | Depends On | Files Sketch |
-|------|-------|------------------|------------|--------------|
-| 04.1 | FastMCP server in-process | Mount FastMCP on the app (`/mcp` streamable HTTP) exposing kb_search, kb_answer, kb_sync_status, kb_list_collections over the same handlers as REST. | 03.4 | `src/beacon/server/mcp.py`, `tests/beacon/integration/test_mcp_tools.py` |
-| 04.2 | MCP stdio mode and error mapping | `beacon mcp-stdio` entry running the same tool set over stdio; taxonomy errors mapped to typed MCP tool errors. | 04.1 | `src/beacon/server/mcp_stdio.py`, `tests/beacon/integration/test_mcp_stdio.py` |
-| 04.3 | Typer CLI | `beacon serve / sync / search / ask` over the in-process app or a remote base URL; problem details rendered humanely; stable exit codes. | 03.4 | `src/beacon/cli.py`, `tests/beacon/integration/test_cli.py` |
-| 04.4 | Model auto-detect UX and doctor | Startup provider report (which LLM/embedding mode and why), `beacon doctor` diagnostics with exact-fix messages, completed Ollama compose profile. | 04.3 | `src/beacon/cli.py`, `docker-compose.yml`, `tests/beacon/unit/test_doctor.py` |
+Epic: 04 - MCP and CLI
+Size: M | 4 files | ~450 LOC
 
-Cost contracts carry over unchanged: MCP `kb_search` performs zero LLM calls and `kb_answer` exactly one, asserted with the same counting-fake seam.
+### Current State
+
+The REST surface serves search, answer, sync, and collections, and the pipelines are transport-free by design: `run_search_pipeline` in `src/beacon/retrieval/pipeline.py` and `run_answer` in `src/beacon/answer/generate.py` take plain objects and were extracted explicitly so Epic 04 could reuse them without FastAPI imports.
+The app factory exposes the seams the routes use: `app.state.state_db`, `app.state.qdrant_store`, `app.state.settings`, plus the test-injectable `app.state.llm_client` (None means a lazy `LiteLlmClient`) and `app.state.embedder` (None means a lazy `EmbedderProvider`), with `_resolve_embedder` in `routes/search.py` documenting the resolution rule.
+No MCP surface exists anywhere in `src/beacon/`.
+`pyproject.toml` pins `fastmcp>=2.0` but the installed interpreter has fastmcp 3.4.4, whose API differs from the 2.x line, so the pin is dishonest about what the code will be written against.
+Pitfall to avoid: do not implement MCP tools as HTTP round-trips against the REST routes; the tools must call the transport-free pipeline functions directly so the cost contracts, typed errors, and test seams hold without a second serialization layer.
+
+### Desired State
+
+`src/beacon/server/mcp.py` defines a small `McpContext` of callables resolving the live seams (settings, state DB, store, embedder, LLM client) and `create_mcp_server(context)` returning a FastMCP server exposing four tools.
+`kb_search(collection, query, top_k?, sources?, tags?)` builds a `FilterSpec`, calls `run_search_pipeline`, and returns the serialized `EvidenceBundle`; it performs zero LLM calls by construction.
+`kb_answer(collection, query, top_k?, model?)` runs the same retrieval then `run_answer` with the identical `abstain_threshold` resolution the REST answer route uses (`retrieval.score_threshold` when `answer.abstain_when_uncertain` else 0.0); abstention is returned as data (`abstained=true` plus `reason`), never as a tool error.
+`kb_sync_status(collection?)` reports per-collection corpus state via `derive_corpus_state` plus the latest job summary from `SyncJobRepo`; `kb_list_collections()` lists collections with their corpus states.
+The MCP server is mounted on the FastAPI app at `/mcp` as streamable HTTP in the same process, with the MCP app lifespan composed with the existing Beacon lifespan.
+Tool seam resolution happens at call time through the context callables, so a counting fake injected on `app.state.llm_client` after startup is honored by both REST and MCP paths.
+Every `BeaconError` becomes a typed MCP tool error carrying its `kind`; unexpected exceptions become a generic tool error with no internals.
+`pyproject.toml` tightens the pin to the installed 3.x line (`fastmcp>=3.4,<4`).
+
+### Gap Analysis
+
+- Missing: the MCP module, the context seam, the four tools, and the `/mcp` mount.
+- Missing: the taxonomy-to-tool-error mapping (transport-neutral errors were built for this in task 01.1 but nothing consumes them for MCP yet).
+- Changes: `src/beacon/server/app.py` mounts the MCP ASGI app and composes lifespans; `pyproject.toml` pin tightened.
+- Blockers: task 03.4 (parallel-safe with 04.3).
+- ROADMAP closure: this task closes the "First provider Generator must route through prompts.build_context_block" entry by construction, because `kb_answer` reuses `run_answer`, whose `_build_messages` routes every evidence text through `build_context_block`; the task marks the entry DONE when it lands.
+
+### Implementation Research
+
+Consult the installed fastmcp (3.4.4) docs for three capabilities and do not assume signatures: tool registration via the tool decorator, obtaining an ASGI application from the server for HTTP mounting (`http_app` exists on the installed `FastMCP` class) with its lifespan composed into the host FastAPI app, and raising typed tool errors versus having unexpected exceptions masked.
+The required mounting behavior is: `/mcp` serves the streamable HTTP transport inside the same process and event loop as REST, both lifespans run, and shutting the app down tears both surfaces down cleanly.
+The required testing capability is fastmcp's in-process client: the installed package provides `fastmcp.client.Client` with an in-memory transport (`FastMCPTransport`) constructed directly from the server instance, so tools are exercised without sockets or subprocesses; consult its docs for exact construction and result shapes.
+Tool inputs and outputs are the existing pydantic schemas dumped to JSON-compatible structures; do not define a parallel schema family.
+The tools must resolve `state_db`, `store`, `embedder`, and `llm_client` through the context at call time (closures over `app.state` in mounted mode) so post-startup fake injection reaches MCP exactly as it reaches REST.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/server/mcp.py` | `McpContext`, `create_mcp_server`, the four kb_ tools, and the taxonomy-to-tool-error translation. |
+| MODIFY | `src/beacon/server/app.py` | Mount the MCP ASGI app at `/mcp` and compose the lifespans. |
+| MODIFY | `pyproject.toml` | Tighten the fastmcp pin to the installed 3.x line. |
+| CREATE | `tests/beacon/integration/test_mcp_tools.py` | In-process client tests: tool listing, search/answer parity, cost contracts, error typing, abstention as data. |
+
+### Acceptance Criteria
+
+- [ ] The in-process MCP client lists exactly kb_search, kb_answer, kb_sync_status, and kb_list_collections, and each tool call succeeds against a synced embedded-Qdrant fixture corpus.
+- [ ] `kb_search` returns evidence whose labels, snippets, and provenance match `POST /search` for the same query and collection.
+- [ ] `kb_search` performs zero LLM provider calls and `kb_answer` exactly one (zero on pre-abstention), asserted with the counting fake injected through `app.state.llm_client`.
+- [ ] `kb_answer` abstention returns `abstained=true` with a reason as tool result data, not a tool error.
+- [ ] A not-ready collection surfaces as a tool error carrying kind `readiness`; an unexpected exception surfaces as a generic tool error with no stack trace or internal detail.
+- [ ] `/mcp` responds over streamable HTTP in the same process as the REST routes, verified through the app's ASGI test client.
+- [ ] `src/beacon/server/mcp.py` imports pipeline functions and repos only, never httpx or the REST route modules, proving no HTTP round-trip.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_mcp_tools.py
+python -m pytest tests/beacon -q
+python -m pytest tests/unit tests/contract -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
 
 ---
 
-## Epic 05: Investigate (task list; detailed just-in-time before this epic starts)
+## Task 04.2: MCP stdio mode, typed MCP error mapping, and the agent quickstart
 
-| Task | Title | Scope (one line) | Depends On | Files Sketch |
-|------|-------|------------------|------------|--------------|
-| 05.1 | LangGraph skeleton, budgets, checkpointing | Graph state model, explicit budget (LLM calls, retrievals, tokens, wall clock), SQLite checkpointer wiring, budget exhaustion as a typed `budget` outcome. | 03.4 | `src/beacon/investigate/graph.py`, `src/beacon/investigate/budget.py`, `tests/beacon/unit/test_budget.py` |
-| 05.2 | Plan, retrieve, grade, reflect, synthesize nodes | Nodes reusing the Epic 03 retrieval path and answer generator; deterministic heuristic grader default; synthesis through the task 03.3 citation-validated path. | 05.1 | `src/beacon/investigate/nodes.py`, `src/beacon/investigate/synthesis.py`, `tests/beacon/integration/test_investigate_loop.py` |
-| 05.3 | POST /investigate with SSE trace and kb_investigate | SSE-streamed step trace over REST, final cited result event, and the MCP tool over the same handler. | 05.2, 04.1 | `src/beacon/server/routes/investigate.py`, `src/beacon/server/mcp.py`, `tests/beacon/integration/test_investigate_api.py` |
-| 05.4 | Budget-regression and cost-contract gates | Counting-fake proof the loop never exceeds any budget dimension and always returns an inspectable trace, including on exhaustion. | 05.2 | `tests/beacon/integration/test_investigate_budgets.py` |
+Epic: 04 - MCP and CLI
+Size: S | 4 files | ~300 LOC
+
+### Current State
+
+After task 04.1 the MCP tools exist only mounted inside the FastAPI app, but local agents (Claude Desktop, Claude Code) typically spawn MCP servers as stdio subprocesses.
+Task 04.1's error translation lives inline with the tools; there is no single table-driven mapping proving every `BeaconErrorKind` is covered.
+No agent-facing documentation exists for connecting either transport.
+Pitfall to avoid: in stdio mode stdout is the protocol channel; any stray `print` or logging handler writing to stdout corrupts the MCP framing, so all diagnostics must go to stderr.
+
+### Desired State
+
+`src/beacon/server/mcp_stdio.py` exposes `main()`: it builds `BeaconSettings` from the environment, constructs the StateDB, QdrantStore, embedder, and lazy LLM client directly (no FastAPI app), builds the server via `create_mcp_server`, runs FastMCP's stdio transport until EOF, and tears the resources down on exit.
+Logging is configured to stderr before the server starts; stdout carries only protocol frames.
+The error mapping in `src/beacon/server/mcp.py` is refactored into one explicit table from `BeaconErrorKind` to tool-error shape (mirroring the `problems.py` status table) so a future kind cannot silently fall through to a generic error.
+`docs/quickstart-mcp.md` gives copy-pasteable configuration for Claude Desktop (stdio command using the environment's python and `python -m beacon.server.mcp_stdio`), Claude Code (`.mcp.json` stdio entry and the `claude mcp add` form), and the streamable HTTP variant pointing at `http://localhost:8000/mcp` of a running `beacon serve`, with every secret referenced by env var name only.
+
+### Gap Analysis
+
+- Missing: the stdio entry point with direct resource construction and stderr-only logging.
+- Missing: the total, table-driven kind-to-tool-error mapping.
+- Missing: the agent quickstart doc.
+- Changes: `src/beacon/server/mcp.py` refactors error translation onto the table.
+- Blockers: task 04.1.
+
+### Implementation Research
+
+Consult the installed fastmcp docs for the stdio run capability (the installed `FastMCP` class exposes a stdio runner alongside `run`); the required behavior is that the process serves tools over stdin/stdout until the client closes the stream, then exits 0 after clean teardown.
+Consult the same docs for how the client's stdio transport spawns and talks to a subprocess (`fastmcp.client` ships stdio transports), because the integration test drives the real subprocess through it.
+The stdio test must pass the venv interpreter path and a temp `BEACON_STATE__DB_PATH` and `BEACON_QDRANT__PATH` through the subprocess environment so the run is fully isolated and offline.
+The mapping table lives beside the tools and is asserted total by a test that iterates `BeaconErrorKind` and fails on any unmapped member.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/server/mcp_stdio.py` | Stdio entry point: settings, direct resource wiring, stderr logging, run, teardown. |
+| MODIFY | `src/beacon/server/mcp.py` | Table-driven `BeaconErrorKind` to tool-error mapping used by all tools. |
+| CREATE | `docs/quickstart-mcp.md` | Claude Desktop and Claude Code configuration for stdio and streamable HTTP. |
+| CREATE | `tests/beacon/integration/test_mcp_stdio.py` | Subprocess stdio handshake plus kb_list_collections; stdout purity; mapping totality test. |
+
+### Acceptance Criteria
+
+- [ ] `python -m beacon.server.mcp_stdio` serves MCP over stdio: the test completes the handshake and a `kb_list_collections` call through the client stdio transport against a temp data dir, fully offline.
+- [ ] Stdout contains only protocol frames and all log output arrives on stderr, asserted by capturing both streams.
+- [ ] Every member of `BeaconErrorKind` has an explicit tool-error mapping; the totality test fails when a kind is added without a mapping.
+- [ ] A taxonomy error raised inside a tool reaches the in-process client as a tool error carrying the mapped kind, covered for at least readiness, not-found, and citation.
+- [ ] `docs/quickstart-mcp.md` contains working Claude Desktop and Claude Code snippets for both transports and references secrets by env var name only.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_mcp_stdio.py tests/beacon/integration/test_mcp_tools.py
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
 
 ---
 
-## Epic 06: Evaluation and Hardening (task list; detailed just-in-time before this epic starts)
+## Task 04.3: Typer CLI: beacon serve, sync, search, ask
 
-| Task | Title | Scope (one line) | Depends On | Files Sketch |
-|------|-------|------------------|------------|--------------|
-| 06.1 | RAGAS golden-set gates in CI | Add ragas to the dev group (deferred from 01.1), curate the golden set, gate CI on faithfulness, answer relevancy, and context precision/recall thresholds. | 03.4 | `src/beacon/evals/ragas_gates.py`, `tests/beacon/evaluation/`, CI workflow file |
-| 06.2 | Tracing and cost accounting | OTel spans around every pipeline stage, structured logs, per-request token and cost accounting via LiteLLM callbacks, secrets never logged (audited). | 03.4 | `src/beacon/server/telemetry.py`, `src/beacon/answer/generate.py`, `tests/beacon/integration/test_telemetry.py` |
-| 06.3 | Load sanity, docs, quickstarts | Basic load sanity checks against compose, docs for REST/MCP/CLI, docker and pipx quickstarts verified end to end. | 06.1, 06.2 | `docs/`, `README.md`, `tests/beacon/performance/` |
+Epic: 04 - MCP and CLI
+Size: M | 3 files | ~450 LOC
+
+### Current State
+
+No `beacon` CLI exists; the console scripts `beacon-kb` and `bkb` point at the `beacon_kb.cli` stub, which prints the version and a notice that the full CLI arrives later.
+That stub and its console scripts must keep working untouched until task 08.1, because the old suite covers them.
+The transport-free pipelines and the sync engine (`SyncEngine.run_sync` with a pre-created job id, connector resolution from stored definition rows as done in `routes/sync.py`) provide everything a CLI needs in-process.
+Pitfall to avoid: do not route the in-process commands through a spun-up HTTP server; local-first means `beacon search` and `beacon ask` work with zero servers running, using the same pipeline functions the routes wrap.
+
+### Desired State
+
+`src/beacon/cli.py` defines a Typer app with commands `serve`, `sync`, `search`, `ask`, and a thin `mcp` command delegating to `mcp_stdio.main`.
+`serve` runs uvicorn against `create_app(settings)` with host and port from config plus flag overrides.
+`sync COLLECTION` defaults to in-process: it resolves the stored connector definition, creates a job record, runs `SyncEngine.run_sync`, and prints the report; with `--url` it instead POSTs `/collections/{c}/sync` on a remote server and polls `/jobs/{id}` until a terminal state.
+`search COLLECTION QUERY` runs `run_search_pipeline` in-process (zero LLM calls) or `POST /search` with `--url`, rendering labels, snippets, source uris, and scores, with `--json` emitting the raw bundle.
+`ask COLLECTION QUESTION` runs retrieval plus `run_answer` (or `POST /answer` with `--url`), rendering the cited answer, or the abstention reason clearly when abstained; abstention exits 0 because it is a correct outcome.
+Exit codes are stable: 0 success including abstention, 1 for any typed `BeaconError` rendered humanely (kind, detail, fix hint where known), 2 for usage errors.
+A module-level `llm_client_factory` attribute is the documented test seam for injecting the counting fake into in-process `ask`.
+`pyproject.toml` adds `beacon = "beacon.cli:main"` under `[project.scripts]` while leaving `beacon-kb` and `bkb` untouched.
+
+### Gap Analysis
+
+- Missing: the entire CLI module, the console script, and the human/JSON renderers.
+- Missing: CLI journey tests.
+- Changes: `pyproject.toml` scripts section (additive only).
+- Blockers: task 03.4 (parallel-safe with 04.1); the `mcp` subcommand lands as a delegate and simply errors helpfully if run before 04.2 merges in the same branch.
+
+### Implementation Research
+
+Consult the installed typer (0.24) docs for application composition and the bundled test runner; the required behavior is that commands run in-process under the test runner with captured output and controlled environment, so journeys are offline and deterministic.
+Remote mode uses httpx against the documented REST surface only, decoding problem+json bodies into the same rendering helper the in-process path uses for `BeaconError`, so both modes present identical messages.
+The in-process journey test seeds a collection and folder source through the state repos and documents route helpers, then walks sync, search, and ask against embedded Qdrant with the fake embedder and counting fake LLM from `tests/beacon/fakes.py`.
+Rendering must not interleave with logging; command output goes through one renderer with a `--json` switch per command so agents can consume the CLI too.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/cli.py` | Typer app: serve, sync, search, ask, mcp; renderers; exit-code policy; problem rendering; llm_client_factory seam. |
+| MODIFY | `pyproject.toml` | Add the `beacon` console script; keep `beacon-kb` and `bkb` unchanged. |
+| CREATE | `tests/beacon/integration/test_cli.py` | Offline journey (sync, search, ask), exit codes, JSON mode, error rendering, cost contracts. |
+
+### Acceptance Criteria
+
+- [ ] `beacon --help` and each subcommand help render; `beacon-kb` and `bkb` behavior is unchanged and the old suite stays green.
+- [ ] The offline journey passes: in-process sync of a folder fixture, search returning labeled evidence, ask returning a cited answer via the counting fake seam.
+- [ ] `search` performs zero LLM provider calls and `ask` exactly one (zero on pre-abstention), asserted with the counting fake through `llm_client_factory`.
+- [ ] An unknown collection exits 1 and renders the not-found kind with an actionable message; usage errors exit 2.
+- [ ] Abstention renders the reason and exits 0.
+- [ ] `--json` output for search and ask parses as JSON and round-trips the `EvidenceBundle` and `AnswerResult` schemas.
+- [ ] `--url` mode issues the documented REST calls (asserted against an in-process app via an httpx transport) and renders remote problem+json identically to local typed errors.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_cli.py
+python -m pytest tests/unit tests/contract -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 04.4: Model auto-detect UX, doctor diagnostics, and Ollama compose profile
+
+Epic: 04 - MCP and CLI
+Size: M | 4 files | ~350 LOC
+
+### Current State
+
+Embedding auto-detect exists and is queryable: `EmbedderMode` (cloud, local, sparse-only) with `_detect_mode` in `src/beacon/ingest/embeddings.py`.
+The LLM side has no detection: `models.llm_model` defaults to `gpt-4o-mini`, and a missing provider key surfaces only at call time as the generic secret-free `BackendError`, which is safe but not actionable.
+`docker-compose.yml` carries an ollama profile stub (image, port, volume) that nothing wires to Beacon, and its comment promises Epic 04 completes it.
+There is no `beacon doctor`, and `serve` startup does not report which model modes are active or why.
+Pitfall to avoid: detection must never make a paid provider call; the only permissible probe is a short-timeout HTTP check against a local Ollama base URL, and even that must be injectable so tests are network-free.
+
+### Desired State
+
+`src/beacon/doctor.py` provides `detect_llm(settings, probe=...)` returning a typed report (configured model, provider key present, Ollama reachability when relevant, availability verdict, exact-fix messages) and `provider_report(settings)` combining embedding mode with reason, LLM verdict, Qdrant mode, and state DB path status.
+`beacon doctor` renders the report with exact-fix messages such as "set BEACON_MODELS__LLM_API_KEY" or "run: docker compose --profile ollama up, then set BEACON_MODELS__LLM_MODEL=ollama/llama3.1".
+`beacon serve` logs the provider report once at startup using the `safe_dump` redaction discipline.
+`beacon ask` runs a pre-flight availability check: when no LLM is available it exits 1 with the exact-fix message and zero provider calls, instead of a generic backend failure.
+The compose ollama profile is completed: healthcheck, a commented model-pull note, and commented env wiring on the beacon service showing exactly how to point Beacon at the ollama service.
+
+### Gap Analysis
+
+- Missing: LLM detection, the combined provider report, the doctor command, the serve startup report, and the ask pre-flight.
+- Changes: `src/beacon/cli.py` gains the doctor command and pre-flight; `docker-compose.yml` completes the ollama profile.
+- Blockers: task 04.3.
+
+### Implementation Research
+
+Consult the installed litellm docs for provider key env conventions and for the Ollama model-name form plus its api-base configuration; the required behavior is that detection reads environment and settings only, classifies the configured model's provider, checks the matching key's presence, and treats an `ollama/` model as available only when the base URL probe succeeds.
+The probe is a callable parameter defaulting to a short-timeout httpx GET; tests inject a fake probe and never touch the network.
+The startup report and doctor share one formatting function so the two surfaces cannot drift.
+Keep the REST answer route untouched in this task: operators are directed to set `BEACON_MODELS__LLM_MODEL` explicitly, which avoids conflicts with the Epic 06 worktree that modifies the answer path.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/doctor.py` | LLM detection with injectable probe, provider report, exact-fix message catalog. |
+| MODIFY | `src/beacon/cli.py` | `beacon doctor`, serve startup report, ask pre-flight with actionable failure. |
+| MODIFY | `docker-compose.yml` | Complete the ollama profile: healthcheck, model-pull note, beacon-to-ollama env wiring examples. |
+| CREATE | `tests/beacon/unit/test_doctor.py` | Detection matrix across env permutations, probe injection, redaction, fix messages. |
+
+### Acceptance Criteria
+
+- [ ] The doctor report covers all three embedding modes with the reason (which env vars decided it), simulated via env manipulation and the fake probe.
+- [ ] LLM verdicts cover: cloud model with key (available), cloud model without key (unavailable plus exact fix), ollama model with probe success (available), ollama model with probe failure (unavailable plus exact fix).
+- [ ] Doctor and detection perform zero paid provider calls and zero real network I/O under test.
+- [ ] `beacon serve` logs the provider report once with all secrets redacted.
+- [ ] `beacon ask` with no available LLM exits 1 with the exact-fix message and zero provider calls, asserted by the counting fake.
+- [ ] `docker compose config -q` passes with and without `--profile ollama`, and the compose file still contains no inline secrets.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/unit/test_doctor.py tests/beacon/integration/test_cli.py
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+docker compose config -q
+docker compose --profile ollama config -q
+```
+
+---
+
+## Task 05.1: LangGraph graph skeleton, budget model, and SQLite checkpointing
+
+Epic: 05 - Investigate
+Size: M | 8 files | ~500 LOC
+
+### Current State
+
+`src/beacon/investigate/__init__.py` is an empty package.
+`InvestigateSettings` in `src/beacon/config.py` carries only `max_iterations`, `max_cost_usd`, and `enable_checkpointing`; there is no LLM-call budget, no token ceiling, and no checkpoint path.
+langgraph 1.2.9 is installed and provides `StateGraph` and the in-memory checkpointer, but the SQLite checkpointer lives in the separate `langgraph-checkpoint-sqlite` package, which is not installed and not declared in the `server` dependency group.
+`BudgetError` exists in the taxonomy with kind `budget` but nothing raises it.
+Pitfall to avoid: do not enforce budgets by convention inside node bodies; enforcement must be structural, with a ledger consulted by graph routing plus a budget-guarded LLM client wrapper, so a buggy or hostile node cannot overspend.
+
+### Desired State
+
+`InvestigateSettings` gains `max_llm_calls` (default 6), `max_total_tokens` (default 32768), and `checkpoint_db_path` (default `data/investigate.db`, a separate file from the beacon state DB), keeps `max_iterations` and `enable_checkpointing`, and documents `max_cost_usd` as enforced through the token ceiling until Epic 06 cost accounting supplies per-model pricing; `safe_dump` covers the new fields.
+`src/beacon/investigate/budget.py` defines a frozen `Budget` built from settings, a `BudgetLedger` tracking steps, LLM calls, and token consumption with per-dimension `would_exceed` checks, and `BudgetedLlmClient`, an `LlmClient` wrapper that records usage from every `LlmResponse` and raises `BudgetError` instead of making a call that would exceed `max_llm_calls`.
+`src/beacon/investigate/graph.py` defines the typed `InvestigateState` (question, filter spec, sub-questions, findings, deduplicated hit pool, trace events, ledger snapshot, outcome) and builds the `StateGraph` skeleton wired plan -> retrieve -> grade -> reflect -> synthesize, where every conditional edge consults the ledger first and routes to a terminal `budget_exhausted` node the moment any dimension would be exceeded.
+Budget exhaustion is a typed outcome carried in the final state (`completed` or `budget_exhausted`), not an in-flight exception, so the trace always survives.
+`src/beacon/investigate/checkpoint.py` builds the checkpointer from settings: the SQLite saver against `checkpoint_db_path` when checkpointing is enabled (creating the parent directory), the in-memory saver otherwise; the thread id is the investigation id.
+`pyproject.toml` adds `langgraph-checkpoint-sqlite` to the `server` group.
+
+### Gap Analysis
+
+- Missing: budget model, ledger, budget-guarded client, graph state, skeleton graph, checkpointer wiring.
+- Missing: the new settings fields and the sqlite checkpointer dependency.
+- Changes: `src/beacon/config.py` (InvestigateSettings section only, to minimize conflict with the Epic 06 worktree which edits other sections), `pyproject.toml`, `src/beacon/investigate/__init__.py` exports.
+- Blockers: task 03.4 (parallel-safe with Epic 04 and Epic 06 worktrees).
+
+### Implementation Research
+
+Consult the installed langgraph (1.2.9) docs for `StateGraph` construction, typed state with reducers, conditional edges, and the checkpointer interface; verify what the installed `langgraph-checkpoint-sqlite` release provides for constructing a SQLite saver (sync and async variants and their lifecycle) rather than assuming constructor signatures.
+The required checkpointing behavior is: invoking the graph with a checkpointer and a thread id persists state per super-step into the configured separate SQLite file, and re-invoking with the same thread id resumes from the recorded step instead of restarting.
+The required budget behavior is: with stub nodes the skeleton runs to the synthesize terminal under a generous budget, and with any single dimension set to exhaust mid-run the graph reaches `budget_exhausted` with all earlier trace events intact and zero further provider calls.
+The ledger snapshot stored in state must be restored on resume so a resumed investigation cannot double-spend; assert this in the unit tests with stub nodes.
+Wall-clock bounding stays out of the budget model in this task; the SSE layer in 05.3 owns request-level timeouts, and this decision is recorded in the module docstring.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| MODIFY | `src/beacon/config.py` | Extend `InvestigateSettings` with max_llm_calls, max_total_tokens, checkpoint_db_path; update safe_dump. |
+| MODIFY | `pyproject.toml` | Add `langgraph-checkpoint-sqlite` to the server group. |
+| MODIFY | `src/beacon/investigate/__init__.py` | Export the investigate surface. |
+| CREATE | `src/beacon/investigate/budget.py` | Budget, BudgetLedger, BudgetedLlmClient with structural refusal. |
+| CREATE | `src/beacon/investigate/graph.py` | InvestigateState, trace events, StateGraph skeleton with budget-guarded routing and terminal outcomes. |
+| CREATE | `src/beacon/investigate/checkpoint.py` | Checkpointer construction from settings; separate SQLite file; thread-id policy. |
+| CREATE | `tests/beacon/unit/test_budget.py` | Ledger arithmetic, would_exceed per dimension, BudgetedLlmClient refusal with zero underlying calls. |
+| CREATE | `tests/beacon/unit/test_graph_skeleton.py` | Stub-node routing, exhaustion per dimension, trace survival, checkpoint resume without double-spend. |
+
+### Acceptance Criteria
+
+- [ ] Budget dimensions come from `InvestigateSettings`; every field is env-overridable and appears redaction-safe in `safe_dump`.
+- [ ] `BudgetedLlmClient` refuses the call that would exceed `max_llm_calls` by raising `BudgetError` with zero underlying provider invocations, asserted with the counting fake.
+- [ ] The skeleton graph with stub nodes reaches synthesize under budget, and reaches `budget_exhausted` when any one of steps, LLM calls, or tokens would be exceeded, preserving all earlier trace events.
+- [ ] With checkpointing enabled the configured separate SQLite file is created and a second invocation with the same thread id resumes from the recorded step; with it disabled no file is written.
+- [ ] A resumed run restores the ledger and cannot exceed any budget dimension cumulatively across the two invocations.
+- [ ] The old suite stays green and `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/unit/test_budget.py tests/beacon/unit/test_graph_skeleton.py
+python -m pytest tests/unit tests/contract -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 05.2: Plan, retrieve, grade, reflect, and synthesize nodes reusing retrieval and answer
+
+Epic: 05 - Investigate
+Size: L | 6 files | ~600 LOC
+
+### Current State
+
+The graph skeleton routes stub nodes under budgets but performs no real work.
+`run_search_pipeline` and `run_answer` are the mandated reuse points; nothing merges evidence across multiple retrieval steps, and there is no planner or grader.
+Pitfall to avoid: do not hand-assemble the synthesis prompt or evidence bundle; merged hits must go back through `assemble_evidence` so labels stay gap-free and budget-bounded, and synthesis must go through `run_answer` so citation validation and abstention are inherited per step rather than reimplemented.
+
+### Desired State
+
+`src/beacon/investigate/nodes.py` implements the five nodes over the state from 05.1.
+`plan` makes exactly one LLM call through the `BudgetedLlmClient` producing up to `max_iterations` sub-questions parsed line-wise; unparseable output degrades to the original question as the single sub-question with a trace warning and no additional calls.
+`retrieve` calls `run_search_pipeline` for the current sub-question with the request `FilterSpec` and accumulates hits into the state hit pool; it performs zero LLM calls.
+`grade` is a deterministic heuristic with zero LLM calls: term-overlap coverage of the sub-question against its retrieved evidence texts marks the sub-question covered or uncovered; the grader is a small protocol seam with the heuristic as default so a future LLM grader draws from the same budget without changing enforcement.
+`reflect` is deterministic with zero LLM calls: continue to the next uncovered sub-question while iterations and budgets allow, otherwise route to synthesize.
+`synthesize` merges the hit pool through `src/beacon/investigate/evidence_merge.py` (dedupe by chunk id keeping best score, final `assemble_evidence` pass under the token budget using `build_fetch_chunk`) and calls `run_answer` on the merged canonical bundle through the `BudgetedLlmClient`: exactly one call, citations validated, abstention inherited.
+`graph.py` gains `run_investigate(question, spec, seams, settings, thread_id)` as the single transport-free entry point that 05.3 and the CLI-free tests reuse.
+
+### Gap Analysis
+
+- Missing: all five node implementations, the merge module, and the runnable entry point.
+- Changes: `src/beacon/investigate/graph.py` swaps stub nodes for real ones and adds the entry point; `src/beacon/investigate/__init__.py` exports it.
+- Blockers: task 05.1.
+
+### Implementation Research
+
+Consult the installed langgraph docs for state update semantics on list-typed channels (reducers) so hit-pool accumulation across retrieve steps is deterministic and append-safe; do not assume annotation forms.
+The default happy path costs exactly two LLM calls (plan plus synthesize), which must be asserted, and the structure guarantees the total can never exceed `max_llm_calls` because both calls pass through the budgeted client.
+The merged bundle is canonical for citation validation: a hostile fake returning labels outside the merged bundle must raise the typed `CitationError`, ported from the task 03.3 adversarial pattern.
+An empty or below-threshold merged pool must pre-abstain inside `run_answer` with zero synthesis calls, leaving plan as the only call of the run.
+Findings recorded per step (sub-question, coverage score, evidence labels used) become the trace payload the SSE layer streams in 05.3, so their shape is a typed model, not an ad-hoc dict.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/investigate/nodes.py` | Plan, retrieve, grade, reflect, synthesize over the budgeted seams. |
+| CREATE | `src/beacon/investigate/evidence_merge.py` | Hit-pool dedupe and the final assemble_evidence pass with gap-free labels. |
+| MODIFY | `src/beacon/investigate/graph.py` | Wire real nodes; add `run_investigate` entry point with trace assembly. |
+| MODIFY | `src/beacon/investigate/__init__.py` | Export `run_investigate` and the trace models. |
+| CREATE | `tests/beacon/unit/test_evidence_merge.py` | Dedupe, best-score retention, gap-free relabeling, token budget respect. |
+| CREATE | `tests/beacon/integration/test_investigate_loop.py` | Full loop on a synced fixture corpus with counting fakes: call counts, citations, degradation, abstention. |
+
+### Acceptance Criteria
+
+- [ ] A full loop over the embedded-Qdrant fixture corpus returns a final cited answer whose citations resolve against the merged canonical bundle.
+- [ ] Call accounting holds: plan exactly one, retrieve zero, grade zero, reflect zero, synthesize exactly one, total two on the happy path, asserted with the counting fake.
+- [ ] Unparseable plan output degrades to a single sub-question with a trace warning and no additional LLM calls.
+- [ ] The hit pool contains no duplicate chunk ids, merged labels are gap-free S1..Sn, and the merged bundle respects the token budget.
+- [ ] A hostile fake citing labels outside the merged bundle raises the typed `CitationError`.
+- [ ] An empty-corpus investigation pre-abstains at synthesis with exactly one total call (plan) and an inspectable trace.
+- [ ] The trace contains one typed event per executed node including ledger snapshots.
+- [ ] `mypy --strict` and ruff pass; the old suite stays green.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/unit/test_evidence_merge.py tests/beacon/integration/test_investigate_loop.py
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 05.3: POST /investigate with SSE trace and the kb_investigate MCP tool
+
+Epic: 05 - Investigate
+Size: M | 6 files | ~500 LOC
+
+### Current State
+
+The investigate loop is callable in-process only.
+`ApiKeyMiddleware` in `src/beacon/server/auth.py` is built on `starlette.middleware.base.BaseHTTPMiddleware`, which buffers responses and breaks streaming; the ROADMAP explicitly requires migrating it to pure ASGI before Epic 05 SSE work.
+The MCP server from 04.1 exposes four tools and needs `kb_investigate`.
+`sse-starlette` is present only as a transitive dependency of the MCP stack, not declared by Beacon.
+Pitfall to avoid: do not run the synchronous graph directly on the event loop; the pipelines use the sync Qdrant client, so the graph must run in a worker thread with events bridged to the async SSE generator, or the stream will stall the server.
+
+### Desired State
+
+`src/beacon/server/auth.py` is rewritten as a pure ASGI middleware with the identical behavior matrix (no key configured passes everything, localhost exempt, bearer check otherwise) and no response buffering; this closes the ROADMAP "ApiKeyMiddleware off BaseHTTPMiddleware" entry.
+`src/beacon/server/routes/investigate.py` serves `POST /investigate`: the request carries question, collection, filters, and optional budget overrides that may lower but never raise the server-configured budgets (raising attempts get a 422 problem).
+The response is SSE: one `step` event per graph super-step carrying the typed trace event (node, sub-question, counts, ledger snapshot), then one `result` event carrying the full final payload (answer or abstention, citations, outcome, trace, diagnostics).
+Errors before streaming starts return problem+json; failures mid-stream emit a terminal `error` event carrying the problem body so clients never hang.
+`sse-starlette` is added explicitly to the `server` dependency group and provides the SSE response type.
+`kb_investigate` joins the MCP server over the same `run_investigate` entry, returning the final result plus the complete step trace, with budget exhaustion as data.
+
+### Gap Analysis
+
+- Missing: the route, the SSE bridging, the MCP tool, and the explicit sse-starlette dependency.
+- Changes: `src/beacon/server/auth.py` (pure ASGI rewrite), `src/beacon/server/app.py` (router registration), `src/beacon/server/mcp.py` (new tool), `pyproject.toml`.
+- Blockers: tasks 05.2 and 04.1 (this is the single cross-track join; hold until 04.1 lands).
+- ROADMAP closure: this task closes the "ApiKeyMiddleware off BaseHTTPMiddleware" entry and marks it DONE when it lands.
+
+### Implementation Research
+
+Consult the installed langgraph docs for streaming graph execution per super-step (the stream modes that yield node updates as they complete); the required behavior is that SSE events are emitted while the graph runs, so a client observes at least one step event before the result event on any multi-step run.
+Consult the installed sse-starlette docs for the event-source response type and disconnect handling; the required behavior is that each event flushes through the ASGI stack immediately and client disconnect cancels the underlying work.
+Thread bridging: run the sync graph via a worker thread and pass events over an async-safe queue or memory stream; name the requirement, and verify the chosen primitive propagates worker exceptions into the terminal error event.
+The auth regression suite from task 01.4 must be rerun unchanged against the ASGI rewrite, plus a new streaming-specific assertion that the first SSE byte arrives before the stream completes, proving no buffering.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| MODIFY | `src/beacon/server/auth.py` | Pure ASGI API-key middleware; identical auth matrix; no response buffering. |
+| CREATE | `src/beacon/server/routes/investigate.py` | POST /investigate with SSE step trace, result event, error event, budget-override clamping. |
+| MODIFY | `src/beacon/server/app.py` | Register the investigate router. |
+| MODIFY | `src/beacon/server/mcp.py` | Add the kb_investigate tool over run_investigate. |
+| MODIFY | `pyproject.toml` | Add sse-starlette to the server group explicitly. |
+| CREATE | `tests/beacon/integration/test_investigate_api.py` | SSE event ordering and shapes, auth streaming matrix, override clamping, mid-stream errors, MCP tool. |
+
+### Acceptance Criteria
+
+- [ ] `POST /investigate` on a fixture corpus with the counting fake streams one or more step events followed by exactly one result event with the cited final answer, parsed by an SSE-aware test client.
+- [ ] With a key configured and a non-localhost client simulated, unauthenticated requests receive a 401 problem and authenticated streams deliver their first event before stream completion, proving the ASGI middleware does not buffer.
+- [ ] The full task 01.4 auth matrix passes unchanged against the rewritten middleware.
+- [ ] Budget overrides above server config are rejected with a 422 problem; overrides below are honored and reflected in the ledger snapshots.
+- [ ] A mid-stream failure emits a terminal error event carrying the problem body; the stream then closes.
+- [ ] `kb_investigate` returns the final result and full trace through the in-process MCP client, with `budget_exhausted` delivered as data.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_investigate_api.py tests/beacon/integration/test_server_skeleton.py
+python -m pytest tests/beacon -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 05.4: Investigate budget-regression and cost-contract tests
+
+Epic: 05 - Investigate
+Size: M | 3 files | ~300 LOC
+
+### Current State
+
+Budgets are structurally enforced by 05.1 and exercised incidentally by 05.2 and 05.3, but no dedicated suite proves every budget dimension across scenarios and surfaces, and the spec requires a budget-regression gate for investigate.
+Pitfall to avoid: do not prove budgets only on the happy path; the load-bearing cases are exhaustion at each dimension, adversarial overspend attempts, and resume, each of which must terminate with an inspectable trace.
+
+### Desired State
+
+`tests/beacon/integration/test_investigate_budgets.py` parametrizes exhaustion per dimension: `max_llm_calls=1` (plan consumes it, the run terminates `budget_exhausted` with zero synthesize calls), `max_iterations=1`, and a small `max_total_tokens`, each asserting outcome, trace completeness, and total provider calls less than or equal to the configured budget.
+An adversarial greedy fake that attempts extra completions inside a node is refused by `BudgetedLlmClient` with zero excess underlying calls.
+The API-level contract holds: `POST /investigate` with budget B performs at most B provider calls, asserted through the app-state seam.
+`tests/beacon/integration/test_investigate_resume.py` proves a checkpointed run interrupted mid-loop resumes from its recorded step and never exceeds any dimension cumulatively across invocations.
+`tests/beacon/fakes.py` gains the shared scenario fakes (greedy client wrapper, scripted plan outputs) so the suite stays deterministic.
+
+### Gap Analysis
+
+- Missing: the dedicated budget-regression suite, the resume suite, and the scenario fakes.
+- Changes: `tests/beacon/fakes.py` (additive).
+- Blockers: task 05.2 (parallel-safe with 05.3).
+
+### Implementation Research
+
+Every scenario measures cost by call counts on the counting fake, never by timing, following the `beacon_kb` counting-fake technique already ported in Epic 02.
+The trace-inspectability assertion is uniform: whatever the outcome, the final state carries one typed event per executed node and a final ledger snapshot whose numbers reconcile with the fake's counters.
+These tests are the budget-regression gate the spec's testing section requires; Epic 06's CI runs the full suite, so no separate workflow wiring is needed here, and the task records that linkage in the test module docstring.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `tests/beacon/integration/test_investigate_budgets.py` | Per-dimension exhaustion, adversarial overspend refusal, API-level call ceiling. |
+| CREATE | `tests/beacon/integration/test_investigate_resume.py` | Checkpoint resume without cumulative overspend. |
+| MODIFY | `tests/beacon/fakes.py` | Greedy and scripted fakes shared by the budget scenarios. |
+
+### Acceptance Criteria
+
+- [ ] Every budget dimension (iterations, LLM calls, tokens) has at least one exhaustion test terminating in `budget_exhausted` with a complete trace and zero calls beyond the budget.
+- [ ] The greedy fake cannot cause even one provider call beyond `max_llm_calls`, asserted by the underlying counter.
+- [ ] `POST /investigate` with a configured budget of B performs at most B provider calls, asserted at the API level via the app-state seam.
+- [ ] A resumed investigation completes without exceeding any dimension summed across both invocations.
+- [ ] Ledger snapshots in the trace reconcile exactly with the fake counters in every scenario.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_investigate_budgets.py tests/beacon/integration/test_investigate_resume.py
+python -m pytest tests/beacon -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 06.1: RAGAS golden-set gates and the CI pipeline
+
+Epic: 06 - Evaluation and Hardening
+Size: M | 6 files | ~550 LOC
+
+### Current State
+
+No CI workflow exists anywhere in the repository (there is no `.github/` directory), so the ROADMAP obligations "PDF CI gate" and "Docker build in CI" have no home.
+ragas was explicitly deferred from task 01.1 and is not installed or declared.
+`src/beacon/evals/__init__.py` is an empty package.
+`AnswerDiagnostics.uncited_answer` exists and is populated but feeds nothing (ROADMAP entry: feed it into the Epic 06 eval pipeline and decide on automatic re-abstention).
+The two guarded PDF tests in `tests/beacon/integration/test_parsing.py` skip unless `BEACON_PDF_MODELS_AVAILABLE=1` signals a pre-populated Docling model cache.
+Pitfall to avoid: RAGAS metrics require an LLM judge; wiring the judge ambiently makes unit tests network-dependent, so the judge must be an injected seam with a deterministic fake for offline runs and a real CI-gated job, mirroring the PDF gate pattern.
+
+### Desired State
+
+`pyproject.toml` adds ragas to the dev group (deferred from 01.1).
+`src/beacon/evals/ragas_gates.py` provides: a golden-set loader over a versioned JSON schema (question, ground truth, expected source uri), a dataset builder that produces evaluation records by running the real pipelines (`run_search_pipeline` plus `run_answer` with an injected client) over the synced fixture corpus, a metric runner computing faithfulness, answer relevancy, context precision, and context recall through an injected judge, and a threshold gate returning a typed report that fails when any metric is below its configured minimum and surfaces per-question `uncited_answer` flags.
+`tests/beacon/fixtures/golden/golden_set.json` curates at least eight questions with ground truths over the Epic 03 fixture corpus.
+`tests/beacon/evaluation/test_ragas_gates.py` covers the offline path end to end with the fake judge and a guarded real-judge test behind `BEACON_RAGAS_JUDGE=1`.
+`.github/workflows/ci.yml` defines: a test job (install `[server,dev]`, ruff, mypy, full pytest including the old suite), a docker job running `docker build` (closes ROADMAP "Docker build in CI"), a pdf-models job that populates and caches the Docling model artifacts, exports `BEACON_PDF_MODELS_AVAILABLE=1`, and runs the guarded parsing tests (closes ROADMAP "[TASK 02.3] PDF CI gate"), and a ragas-gate job that runs the real judge when the provider secret is configured and fails the build below thresholds, skipping with a visible notice otherwise.
+The automatic re-abstention question from the ROADMAP is decided: rejected for v1, with the flag surfaced in the eval report instead; the decision is recorded in the module docstring and the ROADMAP entry updated when the task lands.
+
+### Gap Analysis
+
+- Missing: the ragas dependency, the entire evals module, the golden set, the evaluation tests, and the whole CI pipeline.
+- Changes: `pyproject.toml` (dev group), `src/beacon/evals/__init__.py` exports.
+- Blockers: task 03.4 (parallel-safe with Epic 04 and Epic 05 worktrees).
+- ROADMAP closure: PDF CI gate, Docker build in CI, and the `uncited_answer` eval-feed decision.
+
+### Implementation Research
+
+Consult the current ragas docs (it is not yet installed; resolve the current release) for how to inject a custom judge LLM and judge embeddings into the four metrics; the required behavior is that all judge traffic flows through the injected objects with zero ambient env magic, so the fake judge path is fully offline and the real path uses one explicitly configured provider key from CI secrets.
+If the installed ragas only accepts langchain-style wrappers for the judge, note that langchain-core is already present transitively and declare exactly what is needed rather than assuming; record the chosen adapter in the module docstring.
+The fake judge is deterministic: scripted per-metric scores keyed by question id, so threshold-gate logic and report shape are proven byte-stable offline.
+The CI workflow uses the venv-equivalent pinned Python (3.13 to match the Dockerfile) with pip caching, and the pdf-models job caches the Docling model directory between runs so the gate stays fast.
+Thresholds live in one config dataclass with documented defaults so tuning is a one-line change reviewed like code.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| MODIFY | `pyproject.toml` | Add ragas (and any required judge adapter) to the dev group. |
+| CREATE | `src/beacon/evals/ragas_gates.py` | Golden-set loader, dataset builder over real pipelines, judge seam, metric runner, threshold gate, typed report. |
+| MODIFY | `src/beacon/evals/__init__.py` | Export the evals surface. |
+| CREATE | `tests/beacon/fixtures/golden/golden_set.json` | Golden set over the fixture corpus with ground truths and expected sources. |
+| CREATE | `tests/beacon/evaluation/test_ragas_gates.py` | Offline fake-judge path, threshold failure modes, report shape, guarded real-judge test. |
+| CREATE | `.github/workflows/ci.yml` | Test, docker build, pdf-models gate, and secret-gated ragas judge jobs. |
+
+### Acceptance Criteria
+
+- [ ] The full `tests/beacon` suite passes offline with no ragas judge secrets and no network access.
+- [ ] The fake-judge path executes the same loader, dataset builder, and gate code as CI; only the judge object differs.
+- [ ] The gate fails when any of the four metrics is below its threshold and the report names the failing metric and questions.
+- [ ] The dataset builder performs its answers through the injected counting client, preserving the one-call-per-answer contract during evaluation runs.
+- [ ] Per-question `uncited_answer` flags appear in the report, and the no-auto-re-abstention decision is recorded.
+- [ ] `.github/workflows/ci.yml` parses as valid YAML and contains the four jobs: test, docker build, pdf-models with `BEACON_PDF_MODELS_AVAILABLE=1`, and the secret-gated ragas gate.
+- [ ] `mypy --strict` and ruff pass.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/evaluation/test_ragas_gates.py
+python -m pytest tests/beacon -q
+python -c "import yaml, pathlib; yaml.safe_load(pathlib.Path('.github/workflows/ci.yml').read_text())"
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 06.2: Tracing, cost accounting, budget config, and the rerank knob
+
+Epic: 06 - Evaluation and Hardening
+Size: L | 12 files | ~650 LOC
+
+### Current State
+
+`TOKEN_BUDGET` is a module constant in `src/beacon/retrieval/pipeline.py` with a ROADMAP note to promote it to config (Epic 06).
+`AnswerSettings.llm_timeout_s` bounds wall-clock only; the ROADMAP defers per-token input budget accounting (counting bundle tokens before the call) to Epic 06.
+`pipeline_span` exists and the search/answer routes wrap retrieval, evidence assembly, and answer generation, but the sync engine stages emit no spans, there is no per-request cost figure, `AnswerDiagnostics` has no cost field, logs are unstructured, and Langfuse-compatible export is undocumented.
+`RetrievalSettings.rerank` was deleted as a no-op knob (ROADMAP: re-add wired when testable offline; a `FakeScorer` path exists in `tests/beacon/unit/test_rerank.py` as the template), and `RetrievalSettings.parent_expansion` was deleted pending PARENT records (ROADMAP decision owed).
+Pitfall to avoid: do not silently change default behavior while promoting constants to config; the config defaults must reproduce today's behavior exactly, with tests proving the defaults are no-ops.
+
+### Desired State
+
+`RetrievalSettings` gains `token_budget` (default 8192) and it becomes the operative evidence-assembly budget threaded through both routes and any direct `run_search_pipeline` caller that does not override it; this closes the ROADMAP TOKEN_BUDGET entry.
+`AnswerSettings` gains `max_input_tokens` (default 0 meaning unlimited); when set, `run_answer` compares the bundle's `BudgetRecap` token total against it before the provider call and raises a typed `BudgetError` with zero calls on breach; this closes the ROADMAP per-token budget entry.
+`RetrievalSettings.rerank` (default False) returns wired: `run_search_pipeline` accepts an optional scorer seam and, when enabled, applies the bounded cross-encoder rerank from `retrieval/rerank.py` between retrieval and assembly; offline tests drive the `FakeScorer` path and the real cross-encoder stays a lazy optional import; this closes the ROADMAP rerank-knob entry.
+The parent_expansion knob decision is recorded: it stays deleted until PARENT records materialize, and the ROADMAP entry is updated to point at this decision when the task lands.
+`run_answer` captures a best-effort `cost_usd` using LiteLLM's cost-calculation capability, recorded on a new `AnswerDiagnostics.cost_usd` field, logged structurally, and attached to the answer span along with model and token counts.
+`telemetry.py` gains a structured JSON log formatter (stdlib logging only) and span-attribute helpers; `ingest/sync.py` wraps parse, chunk, embed, stage-write, validate, and promote in `pipeline_span` stages.
+`docs/observability.md` documents the span-stage taxonomy, standard OTel exporter env vars, Langfuse-compatible OTLP export (endpoint and auth headers by env var only), and the cost-accounting fields.
+A secrets audit test drives the app with every secret field set and asserts no secret value reaches any captured log record or span attribute.
+
+### Gap Analysis
+
+- Missing: the two config fields, the input-token gate, cost capture, sync-stage spans, structured logs, the observability doc, and the audit test.
+- Missing: the rerank wiring and its offline tests.
+- Changes: `config.py` (retrieval and answer sections; the Epic 05 worktree edits only the investigate section, so merge overlap is limited and mechanical), `retrieval/pipeline.py`, `retrieval/rerank.py`, `server/routes/search.py`, `server/routes/answer.py`, `answer/generate.py`, `models.py`, `server/telemetry.py`, `ingest/sync.py`.
+- Blockers: task 03.4 (parallel-safe with Epic 04 and Epic 05 worktrees; do not touch investigate files here, since investigate spans belong to Epic 05 through the shared `pipeline_span` seam).
+- ROADMAP closure: TOKEN_BUDGET config field, LLM per-token budget work, RetrievalSettings.rerank re-add, RetrievalSettings.parent_expansion decision.
+
+### Implementation Research
+
+Consult the installed litellm docs for the cost-calculation capability over a completion response; the required behavior is best-effort USD cost derived from the model and token usage, 0.0 for unknown models, and never an exception path (cost failure must not fail an answer).
+The counting fakes report fixed token counts so the cost function is unit-testable deterministically against a known model name, and the unknown-model path is asserted to return 0.0.
+Add `opentelemetry-sdk` to the dev group so the span tests can install an in-memory span exporter and assert stage spans and attributes deterministically instead of skipping.
+The rerank seam mirrors the `LlmClient` pattern: a scorer protocol with the cross-encoder as the lazy production default and the `FakeScorer` in tests, so no model download can ever be triggered by the suite.
+The input-token gate reads `BudgetRecap` totals that assembly already computes; no re-tokenization happens in the answer path.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| MODIFY | `src/beacon/config.py` | Add `retrieval.token_budget`, `retrieval.rerank`, `answer.max_input_tokens`; update safe_dump. |
+| MODIFY | `src/beacon/retrieval/pipeline.py` | Config-driven token budget; optional scorer seam applying bounded rerank before assembly. |
+| MODIFY | `src/beacon/retrieval/rerank.py` | Scorer protocol seam; lazy cross-encoder default unchanged. |
+| MODIFY | `src/beacon/server/routes/search.py` | Thread `token_budget` and the rerank setting from config. |
+| MODIFY | `src/beacon/server/routes/answer.py` | Thread `token_budget`, rerank, and `max_input_tokens` from config. |
+| MODIFY | `src/beacon/answer/generate.py` | Pre-call input-token gate; cost capture into diagnostics; span attributes. |
+| MODIFY | `src/beacon/models.py` | Add `AnswerDiagnostics.cost_usd`. |
+| MODIFY | `src/beacon/server/telemetry.py` | Structured JSON log formatter and span-attribute helpers. |
+| MODIFY | `src/beacon/ingest/sync.py` | Wrap parse, chunk, embed, stage, validate, promote in pipeline_span. |
+| CREATE | `docs/observability.md` | Span taxonomy, OTel env config, Langfuse-compatible OTLP export, cost fields. |
+| CREATE | `tests/beacon/integration/test_telemetry.py` | In-memory exporter span assertions, structured log shape, secrets audit. |
+| CREATE | `tests/beacon/unit/test_cost_and_budgets.py` | Token-budget config threading, input-token gate, cost determinism, rerank knob paths. |
+
+### Acceptance Criteria
+
+- [ ] `BEACON_RETRIEVAL__TOKEN_BUDGET` changes the assembly budget end to end and the search response recap reflects it; the default 8192 reproduces current behavior exactly.
+- [ ] With `max_input_tokens` set below the bundle total, the answer path raises a typed budget problem with zero provider calls; the default 0 changes nothing.
+- [ ] `rerank=True` reorders only the fused candidates through the scorer seam with zero LLM calls and no sentence-transformers import under the fake; `rerank=False` skips the stage entirely.
+- [ ] Non-abstained answers carry token counts and a `cost_usd` greater than or equal to 0.0; unknown models yield 0.0 without error.
+- [ ] With the in-memory exporter installed, a sync emits the six stage spans and an answer span carries model, token, and cost attributes.
+- [ ] With every secret field set, captured logs and span attributes contain no secret value (audit test).
+- [ ] `docs/observability.md` documents Langfuse-compatible OTLP export with secrets by env var name only.
+- [ ] `mypy --strict` and ruff pass; the old suite stays green.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/unit/test_cost_and_budgets.py tests/beacon/integration/test_telemetry.py
+python -m pytest tests/beacon -q
+python -m pytest tests/unit tests/contract -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+```
+
+---
+
+## Task 06.3: Hardening debts, load sanity, docs, and quickstarts
+
+Epic: 06 - Evaluation and Hardening
+Size: L | 14 files | ~850 LOC
+
+### Current State
+
+Revision rows store only the combined pipeline fingerprint hash, so a same-dimension different-model embedding mismatch is undetectable at query time (ROADMAP: store `fingerprint_model_id` as its own column so retrieval compares exactly).
+`_resolve_connector_definition` in `src/beacon/server/routes/sync.py` deliberately picks the first connector-definition row, so a collection with several attached sources silently syncs only one; this multi-source gap is closed here and recorded in the ROADMAP as it lands.
+Every sync fetches each new or changed source twice: once in `plan_sync` for the content hash and once in `SyncEngine._process_source` for the bytes (ROADMAP fetch-result caching entry; doubles web traffic per sync).
+There are no load sanity tests, the README still presents the `beacon_kb` library rather than the Beacon product, and no docker or pipx quickstart exists.
+Pitfall to avoid: the multi-source change must preserve the per-child transient-versus-deleted semantics exactly; a transient failure in one child connector must never retire sources of another, and the Epic 02 regression suites are the proof.
+
+### Desired State
+
+Migration `0006_fingerprint_model_id.sql` adds `revisions.fingerprint_model_id`; the sync engine records `embedder.fingerprint_model_id` at staging, and `HybridRetriever` compares the live revision's stored model id against the query embedder exactly, raising the typed `backend` error for every mismatch class including same-dimension different-model; legacy revisions without the value fall back to the dimension-only check with a logged warning.
+`src/beacon/ingest/connectors/composite.py` implements a composite `Connector` over all of a collection's definition rows: enumeration is the union across children with per-source connector kinds, fetch dispatches to the owning child, transient and deleted outcomes stay per-child, and duplicate canonical uris across definitions raise a typed `ingestion` error; the sync route builds it from all definition rows so one staged revision covers every source.
+`plan_sync` retains fetched bytes (`FetchSuccess` by uri) on the change plan and `SyncEngine._process_source` reuses them with a content-hash recheck, refetching only on mismatch, so a changed source is fetched exactly once per sync.
+`tests/beacon/performance/test_load_sanity.py` (performance marker) runs bounded in-process load: 200 sequential `/search` requests against a synced fixture corpus all succeed within a generous latency ceiling with bounded memory growth, and 50 `/answer` requests through the counting fake hold the one-call contract under repetition; no external load infrastructure.
+`docs/quickstart-docker.md` walks compose up (including the ollama profile) to a cited answer; `docs/quickstart-pipx.md` walks pipx install, `beacon serve`, and the sync/search/ask journey; `README.md` is refreshed to present Beacon the product (server, MCP, CLI, guarantees, quickstart links) with a short pointer to the legacy library section until task 08.1 removes it.
+
+### Gap Analysis
+
+- Missing: the migration and exact model-id comparison, the composite connector, the plan-to-process fetch cache, the load sanity suite, both quickstarts, and the README refresh.
+- Changes: `state/repo.py`, `ingest/sync.py`, `retrieval/hybrid.py`, `ingest/planner.py`, `server/routes/sync.py`.
+- Blockers: tasks 06.1 and 06.2 (same worktree; keeps this epic's branch history linear).
+- ROADMAP closure: exact embedding-mode mismatch detection (`fingerprint_model_id` column), fetch-result caching between plan and process, and the multi-source collections gap (recorded and closed).
+
+### Implementation Research
+
+The mismatch comparison happens where the dimension check already lives in `HybridRetriever`, reading the live revision row the retriever already consults, so no extra query is added to the search path.
+The composite connector is pure composition over the task 02.1 interface; the planner and engine remain unaware of it, which is the proof that the connector seam was designed correctly.
+The fetch cache is carried on the change plan object (bytes plus hash per processed uri), and the engine's recheck hashes the cached bytes rather than trusting staleness; the web connector's mock transport request log is the assertion instrument for exactly-once fetching.
+Load sanity thresholds must be generous enough to never flake CI (embedded Qdrant on shared runners) and the memory bound coarse (tracemalloc or RSS delta with a wide margin); the point is catching leaks and quadratic regressions, not benchmarking.
+The quickstarts are verified by executing every command block as written during validation; where scriptable they are smoke-checked, and the README carries no em dashes and follows the sentence-per-line rule for new long-form sections.
+
+### Files to Create or Modify
+
+| Action | Path | Purpose |
+|--------|------|---------|
+| CREATE | `src/beacon/state/migrations/0006_fingerprint_model_id.sql` | Add `revisions.fingerprint_model_id`. |
+| MODIFY | `src/beacon/state/repo.py` | Record and read the model id on revision rows. |
+| MODIFY | `src/beacon/ingest/sync.py` | Write the model id at staging; reuse planned fetch results with hash recheck. |
+| MODIFY | `src/beacon/ingest/planner.py` | Retain FetchSuccess bytes on the change plan. |
+| MODIFY | `src/beacon/retrieval/hybrid.py` | Exact model-id mismatch detection with legacy fallback warning. |
+| CREATE | `src/beacon/ingest/connectors/composite.py` | Composite connector over all definition rows with per-child semantics. |
+| MODIFY | `src/beacon/server/routes/sync.py` | Build the composite connector from all definition rows. |
+| CREATE | `tests/beacon/integration/test_embedding_mismatch.py` | Same-dimension different-model rejection; legacy fallback. |
+| CREATE | `tests/beacon/integration/test_multi_source_sync.py` | Folder plus web in one revision; per-child transient/deleted semantics. |
+| CREATE | `tests/beacon/integration/test_fetch_caching.py` | Exactly one fetch per changed source via the transport request log. |
+| CREATE | `tests/beacon/performance/test_load_sanity.py` | Bounded search/answer load with latency and memory ceilings. |
+| CREATE | `docs/quickstart-docker.md` | Compose path to a cited answer, including the ollama profile. |
+| CREATE | `docs/quickstart-pipx.md` | pipx path: install, serve, sync, search, ask. |
+| MODIFY | `README.md` | Present the Beacon product with quickstart links; retain a legacy pointer until 08.1. |
+
+### Acceptance Criteria
+
+- [ ] Querying a collection synced with one model using a same-dimension different-model embedder raises a typed `backend` error naming both model ids; a pre-0006 revision row degrades to the dimension-only check with a logged warning.
+- [ ] A collection with a folder definition and a web definition syncs both into one revision; a transient failure in one child never retires sources of the other, and the Epic 02 sync regression suites stay green.
+- [ ] Duplicate canonical uris across definitions fail the sync with a typed `ingestion` error before staging.
+- [ ] A changed web source is fetched exactly once per sync, asserted by the mock transport request log; unchanged sources are not refetched at process time.
+- [ ] The load sanity suite passes within its ceilings and is tagged with the `performance` marker.
+- [ ] Both quickstarts execute as written (verified during validation) and reference secrets by env var name only.
+- [ ] The README presents the product, links both quickstarts and the MCP quickstart, and contains no em dashes.
+- [ ] `mypy --strict` and ruff pass; the old suite stays green.
+
+### Validation Steps
+
+```bash
+python -m pytest tests/beacon/integration/test_embedding_mismatch.py tests/beacon/integration/test_multi_source_sync.py tests/beacon/integration/test_fetch_caching.py
+python -m pytest tests/beacon/performance/test_load_sanity.py -m performance
+python -m pytest tests/beacon -q
+python -m pytest tests/unit tests/contract tests/integration -q
+python -m mypy src/beacon
+python -m ruff check src/beacon tests/beacon
+docker compose config -q
+```
 
 ---
 
