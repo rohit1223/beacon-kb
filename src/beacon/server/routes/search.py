@@ -7,6 +7,10 @@ State seams:
 - ``app.state.embedder``: query-time embedder. ``None`` (the lifespan default)
   means an ``EmbedderProvider`` is constructed lazily from settings on first
   use; tests inject a deterministic fake after the lifespan starts.
+- ``app.state.rerank_scorer``: optional rerank scorer used when the
+  ``retrieval.rerank`` config knob is enabled. Unset or ``None`` means the
+  production cross-encoder loads lazily on first use; tests inject a
+  deterministic fake scorer so the suite never downloads a model.
 """
 
 from __future__ import annotations
@@ -19,7 +23,8 @@ from pydantic import BaseModel, Field
 from beacon.ingest.embeddings import Embedder, EmbedderProvider
 from beacon.models import EvidenceBundle
 from beacon.retrieval.filters import DateRange, FilterSpec
-from beacon.retrieval.pipeline import TOKEN_BUDGET, run_search_pipeline
+from beacon.retrieval.pipeline import run_search_pipeline
+from beacon.retrieval.rerank import Scorer
 from beacon.server.telemetry import pipeline_span
 
 router = APIRouter(tags=["search"])
@@ -106,6 +111,18 @@ def _resolve_embedder(request: Request) -> Embedder:
     return embedder
 
 
+def _resolve_rerank_scorer(request: Request) -> Scorer | None:
+    """Return the app's injected rerank scorer, or ``None`` for the lazy default.
+
+    Reads ``app.state.rerank_scorer`` (unset in production). ``None`` means
+    ``run_search_pipeline`` uses the lazily loaded production cross-encoder
+    when the ``retrieval.rerank`` knob is enabled; tests set a deterministic
+    fake here so no model download can be triggered.
+    """
+    scorer: Scorer | None = getattr(request.app.state, "rerank_scorer", None)
+    return scorer
+
+
 # ---------------------------------------------------------------------------
 # Route
 # ---------------------------------------------------------------------------
@@ -152,7 +169,9 @@ async def search(request: Request, body: SearchRequest) -> EvidenceBundle:
                 spec=spec,
                 query_text=body.query,
                 top_k=resolved_top_k,
-                token_budget=TOKEN_BUDGET,
+                token_budget=settings.retrieval.token_budget,
+                rerank=settings.retrieval.rerank,
+                rerank_scorer=_resolve_rerank_scorer(request),
             )
 
     return bundle

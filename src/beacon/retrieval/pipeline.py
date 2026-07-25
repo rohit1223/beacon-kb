@@ -21,7 +21,8 @@ from beacon.ingest.embeddings import Embedder
 from beacon.models import EvidenceBundle
 from beacon.retrieval.evidence import assemble_evidence
 from beacon.retrieval.filters import FilterSpec
-from beacon.retrieval.hybrid import HybridRetriever
+from beacon.retrieval.hybrid import HybridRetriever, Reranker
+from beacon.retrieval.rerank import DEFAULT_RERANK_MODEL, CrossEncoderReranker, Scorer
 from beacon.state.db import StateDB
 from beacon.storage.payload import chunk_id_to_point_id
 from beacon.storage.qdrant import QdrantStore
@@ -35,8 +36,10 @@ __all__ = [
 TOKEN_BUDGET = 8192
 """Default evidence-assembly token budget shared by search and answer pipelines.
 
-ROADMAP: promote to a configurable field (RetrievalSettings or ServerSettings)
-so operators can tune the cap without a code change (Epic 06).
+This constant is the behavior-preserving default for the
+``RetrievalSettings.token_budget`` config field (Task 06.2); the routes thread
+the config value through, while direct callers that pass no explicit budget
+keep the same 8192 default.
 """
 
 
@@ -79,6 +82,8 @@ def run_search_pipeline(
     token_budget: int = TOKEN_BUDGET,
     max_neighbor_hops: int = 1,
     max_context_per_hit: int = 2,
+    rerank: bool = False,
+    rerank_scorer: Scorer | None = None,
 ) -> EvidenceBundle:
     """Run the full retrieval pipeline for one query and return the bundle.
 
@@ -97,19 +102,38 @@ def run_search_pipeline(
         token_budget:        Evidence-assembly token budget; defaults to TOKEN_BUDGET.
         max_neighbor_hops:   Maximum prev/next hops per primary hit per direction.
         max_context_per_hit: Maximum context chunks added per primary hit.
+        rerank:              When True, apply the bounded cross-encoder rerank
+                             to the fused candidates before evidence assembly.
+                             The reranker only ever reorders the candidate list
+                             (never fetches new candidates) and performs zero
+                             LLM calls.  Default False skips the stage entirely.
+        rerank_scorer:       Optional injected scorer for the rerank stage
+                             (tests use deterministic fakes).  ``None`` with
+                             ``rerank=True`` loads the production
+                             sentence-transformers cross-encoder lazily on the
+                             first rerank call.  Ignored when ``rerank`` is False.
 
     Returns:
         The assembled, labeled, budget-bounded EvidenceBundle.
 
     Raises:
         ReadinessError: When the collection is not READY (no live revision).
-        BackendError:   On Qdrant failures, embedding-mode mismatch, or
-                        missing physical collection.
+        BackendError:   On Qdrant failures, embedding-mode mismatch, or a
+                        missing physical collection; also on rerank scorer
+                        import/load/score failures when ``rerank`` is True.
     """
+    reranker: Reranker | None = None
+    if rerank:
+        reranker = CrossEncoderReranker(
+            model_name=DEFAULT_RERANK_MODEL,
+            scorer=rerank_scorer,
+        )
+
     retriever = HybridRetriever(
         store=store,
         db=state_db,
         embedder=embedder,
+        reranker=reranker,
     )
 
     hits = retriever.search(

@@ -15,6 +15,11 @@ Safety invariants:
   through the alias, and records a FAILED job with problem detail.
 - A transient fetch failure never retires an indexed source; its points are
   carried over and a warning is recorded.
+
+Observability: each engine stage (parse, chunk, embed, stage_write, validate,
+promote) is wrapped in ``pipeline_span`` so a configured OTel exporter sees
+the full sync as a span tree; with no exporter the spans are no-ops (see
+docs/observability.md for the stage taxonomy).
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ from beacon.storage.payload import (
     chunk_id_to_point_id,
 )
 from beacon.storage.qdrant import QdrantStore
+from beacon.telemetry import pipeline_span
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +217,8 @@ class SyncEngine:
             )
             return result
 
-        doc = parse(result.content, result.media_type, source_uri=uri)
+        with pipeline_span("parse", collection=collection_name, source_uri=uri):
+            doc = parse(result.content, result.media_type, source_uri=uri)
 
         chunker = DocumentChunker(
             collection=collection_name,
@@ -219,11 +226,13 @@ class SyncEngine:
             content_hash=content_hash,
             config=self._chunker_config,
         )
-        chunks = chunker.chunk(doc)
+        with pipeline_span("chunk", collection=collection_name, source_uri=uri):
+            chunks = chunker.chunk(doc)
         if not chunks:
             return []
 
-        embeddings = self._embedder.embed([c.text for c in chunks])
+        with pipeline_span("embed", collection=collection_name, source_uri=uri):
+            embeddings = self._embedder.embed([c.text for c in chunks])
 
         ingested_at = _now_iso()
         points: list[tuple[str, dict[str, object], ChunkPayload]] = []
@@ -458,7 +467,10 @@ class SyncEngine:
                         f" an incomplete revision. Prior collection keeps serving."
                     )
                 if points:
-                    self._store.upsert(stage.shadow_collection, points)
+                    with pipeline_span(
+                        "stage_write", collection=collection_name, source_uri=sc.uri
+                    ):
+                        self._store.upsert(stage.shadow_collection, points)
                     chunks_written += len(points)
                 source_repo.upsert(
                     collection_name=collection_name,
@@ -471,11 +483,14 @@ class SyncEngine:
             # Carry over unchanged sources verbatim (zero parse/embed work).
             for sc in plan.sources_unchanged:
                 if stage.prior_collection is not None:
-                    chunks_written += self._copy_source_points(
-                        source_uri=sc.uri,
-                        prior_collection=stage.prior_collection,
-                        shadow_collection=stage.shadow_collection,
-                    )
+                    with pipeline_span(
+                        "stage_write", collection=collection_name, source_uri=sc.uri
+                    ):
+                        chunks_written += self._copy_source_points(
+                            source_uri=sc.uri,
+                            prior_collection=stage.prior_collection,
+                            shadow_collection=stage.shadow_collection,
+                        )
 
             # Preserve transiently-failing sources: never retire them. Their
             # prior-generation points can only be carried over while the
@@ -521,13 +536,15 @@ class SyncEngine:
                 )
 
             # Validate before the flip; then promote atomically.
-            self._validate_stage(
-                stage,
-                expected_points=chunks_written,
-                fingerprint=fingerprint,
-                revision_id=revision_id,
-            )
-            promote(self._store, stage)
+            with pipeline_span("validate", collection=collection_name):
+                self._validate_stage(
+                    stage,
+                    expected_points=chunks_written,
+                    fingerprint=fingerprint,
+                    revision_id=revision_id,
+                )
+            with pipeline_span("promote", collection=collection_name):
+                promote(self._store, stage)
 
             RevisionRepo(self._db).set_live(
                 revision_id, collection_name=collection_name

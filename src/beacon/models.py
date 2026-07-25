@@ -375,6 +375,10 @@ class AnswerDiagnostics(BaseModel):
         abstained:            Whether the run produced an abstention.
         input_tokens:         Prompt token count reported by the provider (0 if unreported).
         output_tokens:        Completion token count reported by the provider (0 if unreported).
+        cost_usd:             Best-effort USD cost of the provider call derived from
+                              the model name and token counts via LiteLLM's cost map.
+                              0.0 for unknown models, on any cost-lookup failure, and
+                              on pre-abstention (zero provider calls).  Never raises.
         elapsed_generation_s: Wall-clock seconds spent in the generation stage.
         uncited_answer:       True when a non-abstained answer contains zero
                               ``[S#]`` citation labels.
@@ -386,6 +390,7 @@ class AnswerDiagnostics(BaseModel):
     abstained: bool
     input_tokens: int = 0
     output_tokens: int = 0
+    cost_usd: float = 0.0
     elapsed_generation_s: float = 0.0
     uncited_answer: bool = False
     """True when a non-abstained answer contains zero [S#] citation labels.

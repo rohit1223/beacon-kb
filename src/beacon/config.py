@@ -129,6 +129,26 @@ class RetrievalSettings(BaseModel):
     sparse signal before returning hits.
     """
 
+    token_budget: int = 8192
+    """Evidence-assembly token budget for search and answer retrieval.
+
+    The default 8192 reproduces the historical ``TOKEN_BUDGET`` module
+    constant exactly. Both routes thread this value into
+    ``run_search_pipeline``; direct pipeline callers that pass no explicit
+    budget get the same default.
+    """
+
+    rerank: bool = False
+    """Enable bounded cross-encoder reranking of the fused candidates.
+
+    When True, ``run_search_pipeline`` applies ``CrossEncoderReranker``
+    between retrieval and evidence assembly: it reorders exactly the fused
+    candidate list (never fetching new candidates) with zero LLM calls.
+    The production scorer (sentence-transformers) is imported lazily on the
+    first rerank call only; tests inject a deterministic fake scorer.
+    Default False skips the rerank stage entirely.
+    """
+
 
 class AnswerSettings(BaseModel):
     """Answer pipeline configuration."""
@@ -154,8 +174,17 @@ class AnswerSettings(BaseModel):
     """Wall-clock timeout in seconds for the single LLM provider call.
 
     Threads through to ``LiteLlmClient(timeout=...)`` so long-running
-    provider calls are bounded. Richer per-token budget work is tracked
-    in ROADMAP (Epic 06).
+    provider calls are bounded.
+    """
+
+    max_input_tokens: int = 0
+    """Maximum evidence-bundle input tokens allowed per answer call.
+
+    When greater than 0, ``run_answer`` compares the bundle's
+    ``BudgetRecap.tokens_packed`` total (already computed by evidence
+    assembly - no re-tokenization) against this ceiling before the provider
+    call and raises a typed ``BudgetError`` with zero provider calls on
+    breach. The default 0 means unlimited and changes nothing.
     """
 
 
@@ -267,12 +296,15 @@ class BeaconSettings(BaseSettings):
             "retrieval": {
                 "top_k": self.retrieval.top_k,
                 "score_threshold": self.retrieval.score_threshold,
+                "token_budget": self.retrieval.token_budget,
+                "rerank": self.retrieval.rerank,
             },
             "answer": {
                 "max_tokens": self.answer.max_tokens,
                 "temperature": self.answer.temperature,
                 "abstain_when_uncertain": self.answer.abstain_when_uncertain,
                 "llm_timeout_s": self.answer.llm_timeout_s,
+                "max_input_tokens": self.answer.max_input_tokens,
             },
             "investigate": {
                 "max_iterations": self.investigate.max_iterations,

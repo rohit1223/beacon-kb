@@ -21,6 +21,12 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
+# LiteLLM refreshes its model price map from GitHub at import time unless this
+# flag pins it to the bundled local copy. Cost-accounting tests (Task 06.2)
+# import litellm through estimate_cost_usd, so pin the map for deterministic,
+# network-free cost lookups.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 
 @pytest.fixture()
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
