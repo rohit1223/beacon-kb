@@ -451,11 +451,15 @@ class TestBudgetedLlmClientRefusal:
         assert client.ledger.llm_calls_made == 3
         assert client.ledger.tokens_used == 45  # 3 * 15
 
-    def test_underlying_property_returns_wrapped_client(self) -> None:
+    def test_wraps_client_without_exposing_it(self) -> None:
+        # The wrapper stores the raw client privately and exposes no public
+        # accessor: a node holding the wrapper must not be able to reach the
+        # unbudgeted client and bypass the ledger.
         fake = _fake_client()
         ledger = _ledger()
         client = BudgetedLlmClient(client=fake, ledger=ledger)
-        assert client.underlying is fake
+        assert client._client is fake
+        assert not hasattr(client, "underlying")
 
 
 class TestBudgetedLlmClientTokenRefusal:

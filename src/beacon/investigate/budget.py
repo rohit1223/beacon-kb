@@ -252,6 +252,35 @@ class BudgetLedger:
         )
 
 
+def require_ledger(snapshot: dict[str, Any] | None) -> BudgetLedger:
+    """Reconstruct a ledger from a state snapshot, failing loud when absent.
+
+    A missing or empty ``ledger_snapshot`` in a running investigation is a
+    programming error: callers must seed the initial state with
+    ``BudgetLedger.to_dict()`` before invoking the graph.  Defaulting to an
+    open (unlimited) budget here would silently disable the structural budget
+    guarantee, so we raise instead.  Shared by the graph routing layer and the
+    node bodies so both consult the same fail-loud rule.
+
+    Args:
+        snapshot: The ``ledger_snapshot`` dict carried in ``InvestigateState``,
+                  or ``None``/empty when the caller forgot to seed it.
+
+    Returns:
+        The ``BudgetLedger`` reconstructed from the snapshot.
+
+    Raises:
+        ValueError: When the snapshot is missing or empty.
+    """
+    if not snapshot:
+        raise ValueError(
+            "InvestigateState is missing its ledger_snapshot; callers must seed "
+            "the initial state with BudgetLedger.to_dict() before invoking the "
+            "graph. Refusing to run without a budget."
+        )
+    return BudgetLedger.from_dict(snapshot)
+
+
 # ---------------------------------------------------------------------------
 # Budget-guarded LLM client wrapper
 # ---------------------------------------------------------------------------
@@ -338,19 +367,10 @@ class BudgetedLlmClient:
         self.ledger = self.ledger.record_llm_call(response)
         return response
 
-    # Expose the underlying client for testing introspection only.
-    @property
-    def underlying(self) -> LlmClient:
-        """The unwrapped provider client; use only for test assertions.
-
-        Returns:
-            The underlying ``LlmClient`` passed at construction time.
-        """
-        return self._client
-
 
 __all__ = [
     "Budget",
     "BudgetLedger",
     "BudgetedLlmClient",
+    "require_ledger",
 ]
