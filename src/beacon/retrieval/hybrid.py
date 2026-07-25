@@ -26,6 +26,7 @@ made.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -36,9 +37,11 @@ from beacon.errors import BackendError, ReadinessError
 from beacon.ingest.embeddings import Embedder
 from beacon.retrieval.filters import FilterSpec, compile_filter
 from beacon.state.db import StateDB
-from beacon.state.repo import CorpusState, derive_corpus_state
+from beacon.state.repo import CorpusState, RevisionRepo, derive_corpus_state
 from beacon.storage.payload import DENSE_VECTOR_NAME, SPARSE_VECTOR_NAME
 from beacon.storage.qdrant import HybridQueryRequest, QdrantStore, QueryResult
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PREFETCH_LIMIT = 50
 """Candidates fetched per prefetch branch before fusion."""
@@ -197,6 +200,14 @@ class HybridRetriever:
                 f"queryable Qdrant collection ({target!r})"
             )
 
+        # Exact embedding-mode check.  The live revision the READY gate implied
+        # carries the embedder identity (mode plus model) it was synced with.
+        # Comparing it against the query embedder catches every mismatch class,
+        # including a same-dimension different-model swap the dense-dimension
+        # check below cannot see.  This reads the live revision row only; no
+        # extra query is added to the Qdrant search path.
+        self._check_embedding_model(collection)
+
         embedding = self._embedder.embed([query_text])[0]
         sparse: qmodels.SparseVector | None = None
         if embedding.sparse_indices:
@@ -281,6 +292,49 @@ class HybridRetriever:
             query_filter=query_filter,
             limit=top_k,
         )
+
+    def _check_embedding_model(self, collection: str) -> None:
+        """Reject a query whose embedder differs from the one that synced.
+
+        Compares the live revision's stored ``fingerprint_model_id`` (mode plus
+        model name, e.g. ``"cloud:text-embedding-3-small"``) against the query
+        embedder's ``fingerprint_model_id`` exactly.  This is the only check
+        that can distinguish two models sharing a dense dimension, so it is the
+        load-bearing guard against silently returning nearest neighbours from a
+        mismatched embedding space.
+
+        Legacy revisions predating migration 0006 carry ``NULL`` here; those
+        degrade to the dimension-only check and a single logged warning rather
+        than a hard failure, so a corpus synced before 0006 stays queryable.
+
+        Raises:
+            BackendError: When both model ids are present and differ.
+        """
+        live_rev = RevisionRepo(self._db).get_live(collection_name=collection)
+        if live_rev is None:
+            # The READY gate already guarantees a live revision; a race that
+            # retires it between the gate and here surfaces as no comparison
+            # (the collection-existence check above already ran).
+            return
+        stored_model_id = live_rev["fingerprint_model_id"]
+        if not stored_model_id:
+            logger.warning(
+                "Collection %r has a live revision without a stored "
+                "fingerprint_model_id (pre-0006); falling back to the "
+                "dimension-only embedding check",
+                collection,
+            )
+            return
+        query_model_id = self._embedder.fingerprint_model_id
+        if stored_model_id != query_model_id:
+            raise BackendError(
+                f"Embedding-mode mismatch for collection {collection!r}: the "
+                f"query embedder {query_model_id!r} does not match the model "
+                f"{stored_model_id!r} the collection was synced with; the query "
+                f"embedder must match the mode/model the collection was synced "
+                f"with (a same-dimension different-model swap is undetectable "
+                f"by dimension alone)"
+            )
 
     def _check_dense_dimension(self, collection: str, query_dim: int) -> None:
         """Reject a query whose dense dimension differs from the collection's.

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi.testclient import TestClient
-from tests.beacon.fakes import FakeConnector, FakeEmbedder, SparseOnlyFakeEmbedder
+from tests.beacon.fakes import FakeConnector, SparseOnlyFakeEmbedder
 
 from beacon.answer.generate import LlmResponse
 from beacon.config import BeaconSettings, QdrantSettings, ServerSettings, StateSettings
@@ -79,7 +79,12 @@ def _build_ready_corpus(
             ),
         }
     if embedder is None:
-        embedder = FakeEmbedder(dimension=8)
+        # Sync with the sparse-only embedder these tests query with so the
+        # revision's stored fingerprint_model_id matches the query embedder's
+        # identity.  A dense sync embedder here would be a genuine
+        # same-corpus embedding-mode mismatch that HybridRetriever now rejects
+        # exactly (Task 06.3), not the behaviour under test.
+        embedder = SparseOnlyFakeEmbedder()
 
     db = StateDB(db_path=settings.state.db_path)
     store = QdrantStore(settings)

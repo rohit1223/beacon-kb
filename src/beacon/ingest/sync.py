@@ -24,6 +24,7 @@ docs/observability.md for the stage taxonomy).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -171,6 +172,50 @@ class SyncEngine:
             )
         return vectors
 
+    @staticmethod
+    def _resolve_fetch(
+        *,
+        uri: str,
+        content_hash: str,
+        connector: Connector,
+        cached: FetchSuccess | None,
+    ) -> FetchResult:
+        """Return the source content, reusing the planner's cache when valid.
+
+        The planner already fetched every enumerated source to compute its
+        content hash and retained the ``FetchSuccess`` on the change plan.  A
+        second fetch here would double web traffic per sync, so the cached
+        bytes are reused - but only after re-hashing them and confirming the
+        digest still matches the planned hash.  Trusting the cache blindly
+        would risk serving stale content if the retained bytes and the planned
+        hash ever diverged (e.g. a connector bug); the recheck makes reuse
+        safe.  Any mismatch, or the absence of a cache entry, falls back to a
+        live fetch.
+
+        Args:
+            uri:          Canonical source URI.
+            content_hash: Content hash recorded by the planner for this URI.
+            connector:    Connector to refetch from when the cache is unusable.
+            cached:       The planner's retained ``FetchSuccess`` or ``None``.
+
+        Returns:
+            A ``FetchResult``: the cached success on a hash match, otherwise the
+            live fetch result.
+        """
+        if cached is not None:
+            recomputed = hashlib.sha256(cached.content).hexdigest()
+            if recomputed == cached.content_hash == content_hash:
+                return cached
+            logger.warning(
+                "Cached fetch for %r did not match the planned hash "
+                "(recomputed=%r cached=%r planned=%r); refetching",
+                uri,
+                recomputed,
+                cached.content_hash,
+                content_hash,
+            )
+        return connector.fetch(uri)
+
     def _process_source(
         self,
         *,
@@ -180,8 +225,16 @@ class SyncEngine:
         fingerprint: str,
         connector: Connector,
         warnings: list[str],
+        cached: FetchSuccess | None = None,
     ) -> list[tuple[str, dict[str, object], ChunkPayload]] | TransientFailure | ConfirmedDeletion:
         """Fetch, parse, chunk, and embed a single source.
+
+        When ``cached`` (the ``FetchSuccess`` the planner already retained for
+        this URI) is supplied and its content hash still matches the planned
+        hash, the cached bytes are reused and no second fetch is issued - so a
+        changed source is fetched exactly once per sync.  The cache is only
+        trusted after re-hashing the cached bytes; on any mismatch (or when no
+        cache is present) the source is refetched.
 
         A fetch that no longer succeeds (the source changed state between
         planning and processing) is recorded as a warning and the actual
@@ -196,6 +249,8 @@ class SyncEngine:
             fingerprint:     Pipeline fingerprint for payload stamping.
             connector:       Connector to fetch content from.
             warnings:        Mutable warning list for the sync report.
+            cached:          The planner's retained ``FetchSuccess`` for this
+                             URI, or ``None`` when nothing was cached.
 
         Returns:
             List of (point_id, vectors_dict, ChunkPayload) tuples for upsert,
@@ -207,7 +262,9 @@ class SyncEngine:
             IngestionError: On parse failure.
             BackendError:   On embedding or storage failure.
         """
-        result: FetchResult = connector.fetch(uri)
+        result = self._resolve_fetch(
+            uri=uri, content_hash=content_hash, connector=connector, cached=cached
+        )
         if not isinstance(result, FetchSuccess):
             warnings.append(
                 f"Source {uri!r} could not be fetched during processing: {result!r}"
@@ -437,6 +494,7 @@ class SyncEngine:
                 collection_name=collection_name,
                 fingerprint=fingerprint,
                 physical_collection=stage.shadow_collection,
+                fingerprint_model_id=self._embedder.fingerprint_model_id,
             )
 
             chunks_written = 0
@@ -453,6 +511,7 @@ class SyncEngine:
                     fingerprint=fingerprint,
                     connector=connector,
                     warnings=warnings,
+                    cached=plan.fetched.get(sc.uri),
                 )
                 if not isinstance(points, list):
                     # A planned source that cannot be fetched during processing

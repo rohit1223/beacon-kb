@@ -45,6 +45,12 @@ class ChangePlan:
         sources_to_delete:  Sources confirmed as deleted by the connector.
         transient_failures: Sources that returned TransientFailure.
         fingerprint_drifted: True when the pipeline fingerprint changed vs the live revision.
+        fetched:            FetchSuccess results retained by URI during planning so
+                            the engine reuses the already-fetched bytes at process
+                            time (with a content-hash recheck) instead of issuing a
+                            second fetch per changed source.  Only successful fetches
+                            of enumerated sources are cached; transient failures and
+                            confirmed deletions are never retained.
     """
 
     sources_to_process: list[SourceClassification] = field(default_factory=list)
@@ -52,6 +58,7 @@ class ChangePlan:
     sources_to_delete: list[SourceClassification] = field(default_factory=list)
     transient_failures: list[SourceClassification] = field(default_factory=list)
     fingerprint_drifted: bool = False
+    fetched: dict[str, FetchSuccess] = field(default_factory=dict)
 
 
 def plan_sync(
@@ -139,6 +146,12 @@ def plan_sync(
                 f" {type(result).__name__!r} for URI {entry.uri!r};"
                 f" expected FetchSuccess, TransientFailure, or ConfirmedDeletion"
             )
+
+        # Retain the fetched bytes so the engine can reuse them at process time
+        # (exactly-once fetch per changed source).  Cached under the enumerated
+        # URI; the engine hashes the cached bytes before trusting them.
+        plan.fetched[entry.uri] = result
+
         existing = source_repo.get(collection_name=collection_name, canonical_uri=entry.uri)
 
         if existing is None:
