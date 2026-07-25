@@ -19,9 +19,13 @@ Error taxonomy
 --------------
 Every ``BeaconError`` is converted to a typed ``ToolError`` whose message
 carries the ``kind`` field of the error so the caller can dispatch on it
-without inspecting class names.  Unexpected exceptions become a generic
-``ToolError`` with a safe, secret-free message - no stack trace or internal
-detail leaks across the tool boundary.
+without inspecting class names.  The kind-to-title mapping is one explicit
+table (``KIND_TO_TOOL_ERROR_TITLE``, mirroring ``KIND_TO_STATUS`` in
+``beacon.problems``) so that adding a new ``BeaconErrorKind`` without an MCP
+mapping is caught by the totality test rather than silently falling through
+to a generic error.  Unexpected exceptions become a generic ``ToolError``
+with a safe, secret-free message - no stack trace or internal detail leaks
+across the tool boundary.
 
 Cost contracts (preserved from the REST layer)
 ----------------------------------------------
@@ -47,7 +51,7 @@ from fastmcp.exceptions import ToolError
 
 from beacon.answer.generate import DEFAULT_ABSTAIN_THRESHOLD, LiteLlmClient, LlmClient, run_answer
 from beacon.config import BeaconSettings
-from beacon.errors import BeaconError, NotFoundError
+from beacon.errors import BeaconError, BeaconErrorKind, NotFoundError
 from beacon.ingest.embeddings import Embedder, EmbedderProvider
 from beacon.models import (
     AnswerResult,
@@ -67,6 +71,7 @@ from beacon.state.repo import (
 from beacon.storage.qdrant import QdrantStore
 
 __all__ = [
+    "KIND_TO_TOOL_ERROR_TITLE",
     "McpContext",
     "create_mcp_server",
 ]
@@ -110,14 +115,33 @@ class McpContext:
 
 # ---------------------------------------------------------------------------
 # Error translation
+#
+# One explicit table: every BeaconErrorKind member must have an entry here.
+# This mirrors KIND_TO_STATUS in beacon.problems for the REST surface.  The
+# totality test in tests/beacon/integration/test_mcp_stdio.py iterates
+# BeaconErrorKind and fails when a kind is added without a mapping, so a new
+# kind can never silently fall through to a generic tool error.
 # ---------------------------------------------------------------------------
+
+KIND_TO_TOOL_ERROR_TITLE: dict[BeaconErrorKind, str] = {
+    BeaconErrorKind.READINESS: "Service Not Ready",
+    BeaconErrorKind.BACKEND: "Backend Error",
+    BeaconErrorKind.INGESTION: "Ingestion Error",
+    BeaconErrorKind.CITATION: "Citation Error",
+    BeaconErrorKind.BUDGET: "Budget Exceeded",
+    BeaconErrorKind.CONFLICT: "Conflict",
+    BeaconErrorKind.NOT_FOUND: "Not Found",
+}
 
 
 def _beacon_error_to_tool_error(exc: BeaconError) -> ToolError:
     """Translate a typed BeaconError to a ToolError carrying the error kind.
 
-    The message format ``kind=<kind>: <message>`` lets callers dispatch on
-    the kind field without inspecting class names.
+    The message format ``kind=<kind>: <title>: <message>`` lets callers
+    dispatch on the kind field (everything before the first colon) without
+    inspecting class names.  The title comes from the explicit
+    ``KIND_TO_TOOL_ERROR_TITLE`` table; an unmapped kind raises ``KeyError``
+    here and is caught by the totality test, never shipped.
 
     Args:
         exc: The BeaconError to translate.
@@ -125,7 +149,8 @@ def _beacon_error_to_tool_error(exc: BeaconError) -> ToolError:
     Returns:
         A ToolError with a kind-prefixed message.
     """
-    return ToolError(f"kind={exc.kind.value}: {exc.message}")
+    title = KIND_TO_TOOL_ERROR_TITLE[exc.kind]
+    return ToolError(f"kind={exc.kind.value}: {title}: {exc.message}")
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +339,7 @@ def create_mcp_server(ctx: McpContext) -> FastMCP:
             List of serialized CollectionResponse objects (one per collection).
 
         Raises:
-            ToolError: With kind=not_found when *collection* is not registered;
+            ToolError: With kind=not-found when *collection* is not registered;
                 with kind prefix on other BeaconErrors; generic on unexpected
                 error.
         """
