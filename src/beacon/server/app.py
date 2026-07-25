@@ -8,6 +8,13 @@ stored on ``app.state`` via the lifespan context.
 Isolation guarantee: two calls to ``create_app`` with different settings
 produce two independent applications that share no store or DB state.
 
+MCP surface (Task 04.1)
+-----------------------
+``create_mcp_server`` is called inside ``create_app`` to build the FastMCP
+server and mount it at ``/mcp`` (streamable HTTP transport).  The MCP server's
+lifespan is composed inside ``_lifespan`` so both surfaces start and stop
+together in the same process and event loop.
+
 Usage::
 
     from beacon.config import BeaconSettings
@@ -22,6 +29,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -43,6 +51,11 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Opens the state DB and QdrantStore on startup and closes them on shutdown
     so that tests using ``TestClient`` get clean teardown without leaking file
     handles or Qdrant embedded connections.
+
+    The MCP sub-app lifespan (session manager for streamable HTTP) is composed
+    here so that both surfaces start and stop in the same lifespan cycle.  The
+    MCP sub-app is stored on ``app.state.mcp_asgi`` by ``create_app`` before
+    this lifespan runs.
 
     The settings object is stored on ``app.state.settings`` by ``create_app``
     before the lifespan runs, so the lifespan can read it directly.
@@ -92,8 +105,13 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if not hasattr(app.state, "embedder"):
         app.state.embedder = None
 
+    # Compose the MCP sub-app lifespan so both surfaces start and stop together.
+    # ``app.state.mcp_asgi`` is set by ``create_app`` before this lifespan runs.
+    mcp_asgi: Any = app.state.mcp_asgi
+
     try:
-        yield
+        async with mcp_asgi.lifespan(mcp_asgi):
+            yield
     finally:
         state_db.close()
         qdrant_store.close()
@@ -108,7 +126,12 @@ def create_app(settings: BeaconSettings | None = None) -> FastAPI:
     3. Registers all exception handlers (problem-details for every error type).
     4. Installs the optional API-key middleware (when key is configured).
     5. Mounts all route routers.
-    6. Hooks in OTel instrumentation (no-op when not configured).
+    6. Builds the MCP server and mounts it at ``/mcp`` (streamable HTTP).
+    7. Stores the MCP ASGI sub-app on ``app.state.mcp_asgi`` so the lifespan
+       can compose its session-manager lifecycle, and the ``FastMCP`` instance
+       on ``app.state.mcp_server`` so in-process MCP clients (tests, embedded
+       hosts) can call tools without going over HTTP.
+    8. Hooks in OTel instrumentation (no-op when not configured).
 
     Args:
         settings: Configuration for this app instance.  If ``None``, a default
@@ -119,6 +142,8 @@ def create_app(settings: BeaconSettings | None = None) -> FastAPI:
         A configured FastAPI application.  The lifespan has not yet been
         entered; call ``app`` from ``TestClient`` or ``uvicorn`` to start it.
     """
+    from beacon.server.mcp import build_mcp_context_from_app_state, create_mcp_server
+
     if settings is None:
         settings = BeaconSettings()
 
@@ -150,6 +175,19 @@ def create_app(settings: BeaconSettings | None = None) -> FastAPI:
     app.include_router(sync_router)
     app.include_router(search_router)
     app.include_router(answer_router)
+
+    # Build the MCP server and mount it at /mcp (streamable HTTP transport).
+    # The context callables close over app.state so that post-startup fake
+    # injection (e.g. app.state.llm_client = counting_fake) is honoured by
+    # MCP tool calls exactly as it is by REST route requests.
+    mcp_ctx = build_mcp_context_from_app_state(app.state)
+    mcp_server = create_mcp_server(mcp_ctx)
+    mcp_asgi = mcp_server.http_app(path="/")
+    # Expose the FastMCP instance itself so in-process MCP clients can call
+    # tools through the same app.state seams without an HTTP round-trip.
+    app.state.mcp_server = mcp_server
+    app.state.mcp_asgi = mcp_asgi
+    app.mount("/mcp", mcp_asgi)
 
     # Wire up OTel instrumentation (no-op when OTel not configured).
     instrument_app(app, settings=settings)
