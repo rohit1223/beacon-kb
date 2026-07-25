@@ -21,7 +21,15 @@ from typing import Any, Protocol, cast
 from beacon.errors import BackendError
 from beacon.retrieval.hybrid import Hit
 
-__all__ = ["CrossEncoderReranker", "Scorer"]
+__all__ = ["DEFAULT_RERANK_MODEL", "CrossEncoderReranker", "Scorer"]
+
+DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+"""Production cross-encoder model loaded lazily when no scorer is injected.
+
+Used by ``run_search_pipeline`` when the ``retrieval.rerank`` config knob is
+enabled without an injected scorer.  The model is never loaded at import time
+or at reranker construction time - only on the first ``rerank`` call.
+"""
 
 
 class Scorer(Protocol):

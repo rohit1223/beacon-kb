@@ -15,10 +15,16 @@ Safety invariants:
   through the alias, and records a FAILED job with problem detail.
 - A transient fetch failure never retires an indexed source; its points are
   carried over and a warning is recorded.
+
+Observability: each engine stage (parse, chunk, embed, stage_write, validate,
+promote) is wrapped in ``pipeline_span`` so a configured OTel exporter sees
+the full sync as a span tree; with no exporter the spans are no-ops (see
+docs/observability.md for the stage taxonomy).
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import uuid
 from dataclasses import dataclass, field
@@ -55,6 +61,7 @@ from beacon.storage.payload import (
     chunk_id_to_point_id,
 )
 from beacon.storage.qdrant import QdrantStore
+from beacon.telemetry import pipeline_span
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +172,50 @@ class SyncEngine:
             )
         return vectors
 
+    @staticmethod
+    def _resolve_fetch(
+        *,
+        uri: str,
+        content_hash: str,
+        connector: Connector,
+        cached: FetchSuccess | None,
+    ) -> FetchResult:
+        """Return the source content, reusing the planner's cache when valid.
+
+        The planner already fetched every enumerated source to compute its
+        content hash and retained the ``FetchSuccess`` on the change plan.  A
+        second fetch here would double web traffic per sync, so the cached
+        bytes are reused - but only after re-hashing them and confirming the
+        digest still matches the planned hash.  Trusting the cache blindly
+        would risk serving stale content if the retained bytes and the planned
+        hash ever diverged (e.g. a connector bug); the recheck makes reuse
+        safe.  Any mismatch, or the absence of a cache entry, falls back to a
+        live fetch.
+
+        Args:
+            uri:          Canonical source URI.
+            content_hash: Content hash recorded by the planner for this URI.
+            connector:    Connector to refetch from when the cache is unusable.
+            cached:       The planner's retained ``FetchSuccess`` or ``None``.
+
+        Returns:
+            A ``FetchResult``: the cached success on a hash match, otherwise the
+            live fetch result.
+        """
+        if cached is not None:
+            recomputed = hashlib.sha256(cached.content).hexdigest()
+            if recomputed == cached.content_hash == content_hash:
+                return cached
+            logger.warning(
+                "Cached fetch for %r did not match the planned hash "
+                "(recomputed=%r cached=%r planned=%r); refetching",
+                uri,
+                recomputed,
+                cached.content_hash,
+                content_hash,
+            )
+        return connector.fetch(uri)
+
     def _process_source(
         self,
         *,
@@ -174,8 +225,16 @@ class SyncEngine:
         fingerprint: str,
         connector: Connector,
         warnings: list[str],
+        cached: FetchSuccess | None = None,
     ) -> list[tuple[str, dict[str, object], ChunkPayload]] | TransientFailure | ConfirmedDeletion:
         """Fetch, parse, chunk, and embed a single source.
+
+        When ``cached`` (the ``FetchSuccess`` the planner already retained for
+        this URI) is supplied and its content hash still matches the planned
+        hash, the cached bytes are reused and no second fetch is issued - so a
+        changed source is fetched exactly once per sync.  The cache is only
+        trusted after re-hashing the cached bytes; on any mismatch (or when no
+        cache is present) the source is refetched.
 
         A fetch that no longer succeeds (the source changed state between
         planning and processing) is recorded as a warning and the actual
@@ -190,6 +249,8 @@ class SyncEngine:
             fingerprint:     Pipeline fingerprint for payload stamping.
             connector:       Connector to fetch content from.
             warnings:        Mutable warning list for the sync report.
+            cached:          The planner's retained ``FetchSuccess`` for this
+                             URI, or ``None`` when nothing was cached.
 
         Returns:
             List of (point_id, vectors_dict, ChunkPayload) tuples for upsert,
@@ -201,7 +262,9 @@ class SyncEngine:
             IngestionError: On parse failure.
             BackendError:   On embedding or storage failure.
         """
-        result: FetchResult = connector.fetch(uri)
+        result = self._resolve_fetch(
+            uri=uri, content_hash=content_hash, connector=connector, cached=cached
+        )
         if not isinstance(result, FetchSuccess):
             warnings.append(
                 f"Source {uri!r} could not be fetched during processing: {result!r}"
@@ -211,7 +274,8 @@ class SyncEngine:
             )
             return result
 
-        doc = parse(result.content, result.media_type, source_uri=uri)
+        with pipeline_span("parse", collection=collection_name, source_uri=uri):
+            doc = parse(result.content, result.media_type, source_uri=uri)
 
         chunker = DocumentChunker(
             collection=collection_name,
@@ -219,11 +283,13 @@ class SyncEngine:
             content_hash=content_hash,
             config=self._chunker_config,
         )
-        chunks = chunker.chunk(doc)
+        with pipeline_span("chunk", collection=collection_name, source_uri=uri):
+            chunks = chunker.chunk(doc)
         if not chunks:
             return []
 
-        embeddings = self._embedder.embed([c.text for c in chunks])
+        with pipeline_span("embed", collection=collection_name, source_uri=uri):
+            embeddings = self._embedder.embed([c.text for c in chunks])
 
         ingested_at = _now_iso()
         points: list[tuple[str, dict[str, object], ChunkPayload]] = []
@@ -428,6 +494,7 @@ class SyncEngine:
                 collection_name=collection_name,
                 fingerprint=fingerprint,
                 physical_collection=stage.shadow_collection,
+                fingerprint_model_id=self._embedder.fingerprint_model_id,
             )
 
             chunks_written = 0
@@ -444,6 +511,7 @@ class SyncEngine:
                     fingerprint=fingerprint,
                     connector=connector,
                     warnings=warnings,
+                    cached=plan.fetched.get(sc.uri),
                 )
                 if not isinstance(points, list):
                     # A planned source that cannot be fetched during processing
@@ -458,7 +526,10 @@ class SyncEngine:
                         f" an incomplete revision. Prior collection keeps serving."
                     )
                 if points:
-                    self._store.upsert(stage.shadow_collection, points)
+                    with pipeline_span(
+                        "stage_write", collection=collection_name, source_uri=sc.uri
+                    ):
+                        self._store.upsert(stage.shadow_collection, points)
                     chunks_written += len(points)
                 source_repo.upsert(
                     collection_name=collection_name,
@@ -471,11 +542,14 @@ class SyncEngine:
             # Carry over unchanged sources verbatim (zero parse/embed work).
             for sc in plan.sources_unchanged:
                 if stage.prior_collection is not None:
-                    chunks_written += self._copy_source_points(
-                        source_uri=sc.uri,
-                        prior_collection=stage.prior_collection,
-                        shadow_collection=stage.shadow_collection,
-                    )
+                    with pipeline_span(
+                        "stage_write", collection=collection_name, source_uri=sc.uri
+                    ):
+                        chunks_written += self._copy_source_points(
+                            source_uri=sc.uri,
+                            prior_collection=stage.prior_collection,
+                            shadow_collection=stage.shadow_collection,
+                        )
 
             # Preserve transiently-failing sources: never retire them. Their
             # prior-generation points can only be carried over while the
@@ -521,13 +595,15 @@ class SyncEngine:
                 )
 
             # Validate before the flip; then promote atomically.
-            self._validate_stage(
-                stage,
-                expected_points=chunks_written,
-                fingerprint=fingerprint,
-                revision_id=revision_id,
-            )
-            promote(self._store, stage)
+            with pipeline_span("validate", collection=collection_name):
+                self._validate_stage(
+                    stage,
+                    expected_points=chunks_written,
+                    fingerprint=fingerprint,
+                    revision_id=revision_id,
+                )
+            with pipeline_span("promote", collection=collection_name):
+                promote(self._store, stage)
 
             RevisionRepo(self._db).set_live(
                 revision_id, collection_name=collection_name

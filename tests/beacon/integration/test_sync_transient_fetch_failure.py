@@ -158,18 +158,23 @@ def test_confirmed_deletion_retires_source(tmp_path: Path) -> None:
 
 
 def test_planned_source_transient_during_processing_fails_sync(tmp_path: Path) -> None:
-    """Planned source fetch returning TransientFailure during processing fails the sync.
+    """Planned source that cannot be (re)fetched during processing fails the sync.
 
-    The planner sees doc1 as new (succeeds at planning time).  Before the
-    engine's _process_source call the connector switches to returning
-    TransientFailure for doc1.  The engine must raise BackendError, mark the
-    job FAILED, and leave the prior alias target unchanged so the prior
-    collection keeps serving.
+    Task 06.3 makes fetching exactly-once: the planner's ``FetchSuccess`` bytes
+    are reused at process time after a content-hash recheck, and only a recheck
+    mismatch triggers a refetch.  This test drives that refetch path: the
+    planner's cached bytes carry a hash that will not survive the recheck, so
+    ``_process_source`` refetches doc1 - and that refetch returns
+    ``TransientFailure``.  The engine must raise BackendError, mark the job
+    FAILED, and leave the prior alias target unchanged so the prior collection
+    keeps serving.
 
-    This guards the invariant documented in sync.py: promoting a revision
-    that is missing a planned source silently drops indexed content from the
-    live corpus and must never happen.
+    This guards the invariant documented in sync.py: promoting a revision that
+    is missing a planned source silently drops indexed content from the live
+    corpus and must never happen.
     """
+    from beacon.ingest.connectors.base import FetchSuccess
+
     store, db, settings = _make_everything(tmp_path)
 
     try:
@@ -186,21 +191,30 @@ def test_planned_source_transient_during_processing_fails_sync(tmp_path: Path) -
         assert prior_alias_target is not None
 
         # Add doc1: the planner will classify it as new (sources_to_process).
-        connector.add_source("fake://doc1", b"# New\n\nNew document.")
+        doc1_bytes = b"# New\n\nNew document."
+        connector.add_source("fake://doc1", doc1_bytes)
 
-        # After planning succeeds, make doc1's fetch degrade to TransientFailure
-        # so _process_source returns None.
+        # Plan-time fetch returns a FetchSuccess whose content_hash intentionally
+        # does NOT match its bytes, so the engine's cache recheck fails and it
+        # refetches.  The refetch (second call) returns TransientFailure.
         original_fetch = connector.fetch
         call_counts: dict[str, int] = {"doc1": 0}
 
         def patched_fetch(uri: str) -> object:
             if uri == "fake://doc1":
                 call_counts["doc1"] += 1
-                if call_counts["doc1"] > 1:
-                    # Second call is from _process_source; return transient.
-                    return TransientFailure(
-                        uri=uri, reason="Degraded during processing"
+                if call_counts["doc1"] == 1:
+                    # Planning fetch: valid-looking success but a mismatched
+                    # hash so the process-time recheck forces a refetch.
+                    return FetchSuccess(
+                        content=doc1_bytes,
+                        content_hash="0" * 64,
+                        media_type="text/markdown",
                     )
+                # Second call is the process-time refetch; return transient.
+                return TransientFailure(
+                    uri=uri, reason="Degraded during processing"
+                )
             return original_fetch(uri)
 
         connector.fetch = patched_fetch  # type: ignore[assignment]

@@ -412,6 +412,7 @@ class RevisionRepo:
         chunk_count: int = 0,
         source_count: int = 0,
         physical_collection: str | None = None,
+        fingerprint_model_id: str | None = None,
     ) -> None:
         """Insert a new STAGED revision record.
 
@@ -422,6 +423,11 @@ class RevisionRepo:
             chunk_count:          Number of chunks in this revision (0 until set_live).
             source_count:         Number of sources in this revision.
             physical_collection:  Name of the Qdrant shadow collection for this revision.
+            fingerprint_model_id: Embedder model identity string (mode plus model
+                                  name) recorded so retrieval can compare the
+                                  query embedder against this revision exactly.
+                                  ``None`` only for callers predating migration
+                                  0006; the sync engine always supplies it.
 
         Raises:
             BackendError: On SQLite write failure.
@@ -433,12 +439,14 @@ class RevisionRepo:
                 """
                 INSERT INTO revisions
                     (revision_id, collection_name, fingerprint, status,
-                     chunk_count, source_count, physical_collection, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     chunk_count, source_count, physical_collection,
+                     fingerprint_model_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(revision_id) DO NOTHING
                 """,
                 (revision_id, collection_name, fingerprint, RevisionStatus.STAGED,
-                 chunk_count, source_count, physical_collection, now, now),
+                 chunk_count, source_count, physical_collection,
+                 fingerprint_model_id, now, now),
             )
             self._conn.execute("COMMIT")
         except sqlite3.Error as exc:

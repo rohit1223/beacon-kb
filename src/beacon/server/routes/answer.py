@@ -28,9 +28,13 @@ from pydantic import BaseModel, Field
 from beacon.answer.generate import LiteLlmClient, LlmClient, run_answer
 from beacon.models import AnswerResult
 from beacon.retrieval.filters import FilterSpec
-from beacon.retrieval.pipeline import TOKEN_BUDGET, run_search_pipeline
-from beacon.server.routes.search import DateRangeFilter, _resolve_embedder
-from beacon.server.telemetry import pipeline_span
+from beacon.retrieval.pipeline import run_search_pipeline
+from beacon.server.routes.search import (
+    DateRangeFilter,
+    _resolve_embedder,
+    _resolve_rerank_scorer,
+)
+from beacon.server.telemetry import pipeline_span, set_span_attributes
 
 router = APIRouter(tags=["answer"])
 
@@ -96,6 +100,8 @@ async def answer(request: Request, body: AnswerRequest) -> AnswerResult:
         503 problem+json if the collection is not ready (ReadinessError).
         422 problem+json if the model cites a label absent from the bundle
         (CitationError).
+        402 problem+json if ``answer.max_input_tokens`` is set and the bundle
+        exceeds it (BudgetError; zero provider calls were made).
     """
     settings = request.app.state.settings
     resolved_top_k = body.top_k if body.top_k is not None else settings.retrieval.top_k
@@ -122,7 +128,9 @@ async def answer(request: Request, body: AnswerRequest) -> AnswerResult:
                 spec=spec,
                 query_text=body.query,
                 top_k=resolved_top_k,
-                token_budget=TOKEN_BUDGET,
+                token_budget=settings.retrieval.token_budget,
+                rerank=settings.retrieval.rerank,
+                rerank_scorer=_resolve_rerank_scorer(request),
             )
 
     # Resolve the LLM client from the app-state seam (supports test injection).
@@ -138,7 +146,7 @@ async def answer(request: Request, body: AnswerRequest) -> AnswerResult:
         else 0.0
     )
 
-    with pipeline_span("answer_generation", collection=body.collection):
+    with pipeline_span("answer_generation", collection=body.collection) as span:
         result: AnswerResult = run_answer(
             bundle,
             body.query,
@@ -147,6 +155,17 @@ async def answer(request: Request, body: AnswerRequest) -> AnswerResult:
             temperature=settings.answer.temperature,
             max_tokens=settings.answer.max_tokens,
             abstain_threshold=abstain_threshold,
+            max_input_tokens=settings.answer.max_input_tokens,
+        )
+        # Attach cost-accounting attributes to the answer span (no-op span
+        # when no OTel exporter is configured; never raises).
+        set_span_attributes(
+            span,
+            model=result.diagnostics.model,
+            input_tokens=result.diagnostics.input_tokens,
+            output_tokens=result.diagnostics.output_tokens,
+            cost_usd=result.diagnostics.cost_usd,
+            abstained=result.diagnostics.abstained,
         )
 
     return result

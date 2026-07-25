@@ -1,0 +1,66 @@
+{
+  "schema_version": "1",
+  "description": "Golden question set over the Epic 03 fixture corpus (python.md, databases.md, kubernetes.md, ml.md). Used by the RAGAS evaluation harness in Epic 06.",
+  "items": [
+    {
+      "id": "q01",
+      "question": "What is the Global Interpreter Lock in Python and why does it matter for concurrency?",
+      "ground_truth": "The Global Interpreter Lock (GIL) is a mutex that protects access to Python objects, preventing multiple threads from executing Python bytecodes simultaneously. This means that even on multi-core machines, Python threads cannot achieve true parallelism for CPU-bound tasks. To handle concurrency around the GIL, developers use the multiprocessing module, async I/O, or native extensions like NumPy that release the GIL.",
+      "expected_source_uri": "fixture://corpus/python.md"
+    },
+    {
+      "id": "q02",
+      "question": "How do list comprehensions work in Python?",
+      "ground_truth": "List comprehensions are a concise way to create lists in Python. Instead of writing a for-loop to build a list, a comprehension expresses the same logic inline, for example [x * 2 for x in range(10)]. They also support conditions, such as [x for x in items if x > 0].",
+      "expected_source_uri": "fixture://corpus/python.md"
+    },
+    {
+      "id": "q03",
+      "question": "What are database indexes and how do B-tree indexes speed up queries?",
+      "ground_truth": "Indexes are data structures that speed up lookups by maintaining a sorted copy of one or more columns. A B-tree index allows the database to find rows matching a WHERE clause without scanning every row. Without an index, the engine performs a full table scan, which is slow on large tables.",
+      "expected_source_uri": "fixture://corpus/databases.md"
+    },
+    {
+      "id": "q04",
+      "question": "What does ACID stand for in the context of database transactions?",
+      "ground_truth": "ACID stands for Atomicity, Consistency, Isolation, and Durability. Atomicity guarantees all statements in a transaction succeed or all are rolled back. Consistency ensures the database moves from one valid state to another. Isolation controls how concurrent transactions see each other's intermediate changes. Durability guarantees that committed changes survive crashes.",
+      "expected_source_uri": "fixture://corpus/databases.md"
+    },
+    {
+      "id": "q05",
+      "question": "What is the basic scheduling unit in Kubernetes and what does a Deployment do?",
+      "ground_truth": "The basic unit of scheduling in Kubernetes is the Pod. A Pod encapsulates one or more containers that share network namespace and storage volumes. Deployments manage the desired state for stateless applications. A Deployment declares how many replicas of a Pod should be running and rolls out updates gradually using rolling update strategy.",
+      "expected_source_uri": "fixture://corpus/kubernetes.md"
+    },
+    {
+      "id": "q06",
+      "question": "How do Kubernetes Services expose Pods and what types are available?",
+      "ground_truth": "Services expose a set of Pods as a stable network endpoint. A ClusterIP Service is reachable only within the cluster. A NodePort Service opens a port on every node. A LoadBalancer Service provisions an external load balancer from the cloud provider.",
+      "expected_source_uri": "fixture://corpus/kubernetes.md"
+    },
+    {
+      "id": "q07",
+      "question": "What is gradient descent and how does the learning rate affect training?",
+      "ground_truth": "Gradient descent is the core optimization algorithm used to train neural networks. It iteratively adjusts model parameters in the direction that reduces the loss function. The learning rate controls how large each step is during gradient descent. Too large a learning rate causes divergence; too small causes slow convergence.",
+      "expected_source_uri": "fixture://corpus/ml.md"
+    },
+    {
+      "id": "q08",
+      "question": "What is overfitting and what techniques reduce it?",
+      "ground_truth": "Overfitting occurs when a model memorizes training data but generalizes poorly. Regularization techniques like dropout and weight decay reduce overfitting. Batch normalization stabilizes training by normalizing activations within each mini-batch.",
+      "expected_source_uri": "fixture://corpus/ml.md"
+    },
+    {
+      "id": "q09",
+      "question": "What is the difference between supervised and unsupervised learning?",
+      "ground_truth": "Supervised learning trains a model on labeled examples to predict outputs for unseen inputs. Unsupervised learning discovers structure in unlabeled data, such as clustering similar records together.",
+      "expected_source_uri": "fixture://corpus/ml.md"
+    },
+    {
+      "id": "q10",
+      "question": "What is the purpose of Python decorators and what are common use cases?",
+      "ground_truth": "Decorators are a powerful Python feature that lets you modify or enhance functions without changing their source. A decorator is simply a callable that wraps another callable. The @property decorator creates managed attributes, and @staticmethod removes the implicit self parameter. Custom decorators are used for logging, caching, authentication, and timing.",
+      "expected_source_uri": "fixture://corpus/python.md"
+    }
+  ]
+}

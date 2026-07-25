@@ -1,0 +1,228 @@
+# Beacon KB - Continuous Integration
+#
+# Five jobs:
+#
+#   test       - ruff, mypy, full pytest suite (all offline tests)
+#   docker     - Docker image build to catch Dockerfile regressions (closes ROADMAP "Docker build in CI")
+#   pdf-models - Docling layout/table model cache + PDF-gated pytest (closes ROADMAP "[TASK 02.3] PDF CI gate")
+#   ragas-gate - Real RAGAS judge evaluation over the golden set (secret-gated; skips visibly when secret absent)
+#   all-green  - Terminal aggregation of test + docker + pdf-models for branch protection
+#
+# Python version: 3.13 - matches the Dockerfile runtime stage.
+# pip cache: keyed on pyproject.toml so cache misses only on dependency changes.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job: test
+  # Runs linters, type checker, and the full offline pytest suite.
+  # ---------------------------------------------------------------------------
+  test:
+    name: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: pip install -e ".[dev,html,pdf,server]"
+
+      - name: Ruff check
+        run: python -m ruff check .
+
+      - name: mypy
+        run: python -m mypy
+
+      - name: pytest (offline)
+        run: python -m pytest -q
+
+  # ---------------------------------------------------------------------------
+  # Job: docker
+  # Builds the Docker image to catch Dockerfile regressions.
+  # Closes ROADMAP entry: "Docker build in CI".
+  # ---------------------------------------------------------------------------
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build --tag beacon-kb:ci .
+
+  # ---------------------------------------------------------------------------
+  # Job: pdf-models
+  # Downloads and caches Docling layout/table model artifacts, then runs the
+  # PDF-gated pytest tests with BEACON_PDF_MODELS_AVAILABLE=1.
+  # Closes ROADMAP entry: "[TASK 02.3] PDF CI gate".
+  # ---------------------------------------------------------------------------
+  pdf-models:
+    name: pdf models gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: pip install -e ".[dev,html,pdf,server]"
+
+      - name: Cache Docling models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/docling
+          key: ${{ runner.os }}-docling-models-v1
+          restore-keys: |
+            ${{ runner.os }}-docling-models-
+
+      - name: Pre-download Docling models
+        # Download the layout and table-structure models before running tests.
+        # The HF_HOME override keeps models in a predictable cached path.
+        # HF_HUB_OFFLINE must NOT be set here - we need network for the download.
+        env:
+          HF_HOME: ~/.cache/docling
+        run: |
+          python - <<'EOF'
+          from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+          from docling.datamodel.pipeline_options import PdfPipelineOptions
+          options = PdfPipelineOptions()
+          options.do_ocr = False
+          options.do_table_structure = True
+          # Instantiating the pipeline triggers model downloads on first run;
+          # subsequent runs hit the cache set above.
+          StandardPdfPipeline(pipeline_options=options)
+          print("Docling models ready.")
+          EOF
+
+      - name: pytest (PDF-gated tests)
+        env:
+          BEACON_PDF_MODELS_AVAILABLE: "1"
+          HF_HOME: ~/.cache/docling
+        run: |
+          python -m pytest tests/beacon/integration/test_parsing.py -q
+
+  # ---------------------------------------------------------------------------
+  # Job: ragas-gate
+  # Runs the real RAGAS judge over the golden set when RAGAS_OPENAI_API_KEY is
+  # configured. Skips visibly (no failure) when the secret is absent.
+  # The secret name RAGAS_OPENAI_API_KEY is kept separate from the general
+  # OPENAI_API_KEY secret so the gate can be toggled independently.
+  # ---------------------------------------------------------------------------
+  ragas-gate:
+    name: ragas evaluation gate
+    runs-on: ubuntu-latest
+    # Run only after the offline test job passes.
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-ragas-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies (including ragas)
+        run: pip install -e ".[dev,html,pdf,server]" ragas>=0.4
+
+      - name: Check if RAGAS judge secret is configured
+        id: check-secret
+        env:
+          RAGAS_OPENAI_API_KEY: ${{ secrets.RAGAS_OPENAI_API_KEY }}
+        run: |
+          if [ -n "$RAGAS_OPENAI_API_KEY" ]; then
+            echo "secret_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "secret_present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notice - RAGAS judge skipped (secret not configured)
+        if: steps.check-secret.outputs.secret_present == 'false'
+        run: |
+          echo "::notice::RAGAS evaluation gate skipped - RAGAS_OPENAI_API_KEY secret is not configured. Configure the secret in repository settings to enable the real judge."
+
+      - name: Run RAGAS golden-set gate
+        if: steps.check-secret.outputs.secret_present == 'true'
+        env:
+          BEACON_RAGAS_JUDGE: "1"
+          OPENAI_API_KEY: ${{ secrets.RAGAS_OPENAI_API_KEY }}
+        run: |
+          python -m pytest tests/beacon/evaluation/test_ragas_gates.py::TestRealJudge -v
+
+  # ---------------------------------------------------------------------------
+  # Job: all-green
+  # Terminal aggregation job so branch protection can require a single check.
+  # Runs even when upstream jobs fail (if: always()) and inspects each result
+  # explicitly, so a skipped or cancelled job is treated as a failure rather
+  # than silently passing.
+  # ragas-gate is deliberately excluded: it is secret-gated and may be legitimately skipped.
+  # ---------------------------------------------------------------------------
+  all-green:
+    name: all green
+    runs-on: ubuntu-latest
+    needs: [test, docker, pdf-models]
+    if: always()
+
+    steps:
+      - name: Verify required jobs succeeded
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+          PDF_MODELS_RESULT: ${{ needs.pdf-models.result }}
+        run: |
+          echo "test:       $TEST_RESULT"
+          echo "docker:     $DOCKER_RESULT"
+          echo "pdf-models: $PDF_MODELS_RESULT"
+          status=0
+          for result in "$TEST_RESULT" "$DOCKER_RESULT" "$PDF_MODELS_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::Required job finished with result '$result' (expected 'success')."
+              status=1
+            fi
+          done
+          exit "$status"

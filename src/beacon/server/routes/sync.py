@@ -14,6 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 
 from beacon.ingest.chunking import ChunkerConfig
 from beacon.ingest.connectors.base import Connector, ConnectorKind
+from beacon.ingest.connectors.composite import CompositeConnector
 from beacon.ingest.connectors.folder import FolderConnector
 from beacon.ingest.connectors.web import WebConnector
 from beacon.ingest.embeddings import EmbedderProvider
@@ -141,12 +142,45 @@ def _instantiate_connector(
     raise HTTPException(status_code=422, detail=f"Unsupported connector kind: {connector_kind!r}")
 
 
+def _build_connector(
+    definitions: list[tuple[str, dict[str, object]]],
+    *,
+    web_transport_factory: WebTransportFactory | None = None,
+) -> Connector:
+    """Build a single connector spanning every collection definition.
+
+    Each definition becomes a child connector; a collection with one definition
+    yields that connector directly, and a collection with several yields a
+    ``CompositeConnector`` over all of them so one staged revision covers every
+    source.
+
+    Args:
+        definitions:           Non-empty list of (kind, config) tuples.
+        web_transport_factory: Optional factory forwarded to each web child.
+
+    Returns:
+        A single ``Connector`` (bare child or composite).
+
+    Raises:
+        HTTPException: 422 propagated from ``_instantiate_connector`` for an
+            unsupported kind or missing required fields.
+    """
+    children = [
+        _instantiate_connector(
+            kind, config, web_transport_factory=web_transport_factory
+        )
+        for kind, config in definitions
+    ]
+    if len(children) == 1:
+        return children[0]
+    return CompositeConnector(children)
+
+
 async def _run_sync_background(
     *,
     collection_name: str,
     job_id: str,
-    connector_kind: str,
-    connector_config: dict[str, object],
+    definitions: list[tuple[str, dict[str, object]]],
     store: object,
     settings: object,
     web_transport_factory: WebTransportFactory | None = None,
@@ -165,8 +199,9 @@ async def _run_sync_background(
     Args:
         collection_name:       Logical collection name.
         job_id:                Pre-created PENDING job identifier.
-        connector_kind:        Connector kind string.
-        connector_config:      Connector-specific config dict.
+        definitions:           Non-empty list of (connector_kind, config) tuples;
+                               several definitions are composed into one connector
+                               so a single staged revision covers every source.
         store:                 QdrantStore instance owned by the app.
         settings:              BeaconSettings instance.
         web_transport_factory: Optional factory for ``WebConnector`` transport
@@ -183,12 +218,12 @@ async def _run_sync_background(
         db = StateDB(db_path=settings.state.db_path)
         try:
             try:
-                connector = _instantiate_connector(
-                    connector_kind,
-                    connector_config,
+                connector = _build_connector(
+                    definitions,
                     web_transport_factory=web_transport_factory,
                 )
-                # WebConnector owns an httpx.Client; close it when the sync
+                # A connector may own an httpx.Client (WebConnector, or a
+                # CompositeConnector wrapping one); close it when the sync
                 # finishes so connection pools are released.  Connectors
                 # without a close() method (e.g. FolderConnector) need no
                 # cleanup, hence the conditional context.
@@ -256,23 +291,47 @@ def _parse_config_dict(raw_json: str) -> dict[str, object]:
     return {str(k): v for k, v in raw.items()}
 
 
-def _resolve_connector_definition(
+def _definition_row_to_config(defn: sqlite3.Row) -> tuple[str, dict[str, object]]:
+    """Extract (kind, config) from one connector-definition row.
+
+    The config comes from ``config_json``; rows created before migration 0005
+    that encoded the config JSON in the canonical_uri (``kind://{json}``) are
+    still parsed for backward compatibility.
+
+    Args:
+        defn: A connector-definition source row.
+
+    Returns:
+        Tuple of (connector_kind, connector_config).
+    """
+    connector_kind = str(defn["connector_kind"])
+    config_json_str = defn["config_json"]
+    if config_json_str:
+        return connector_kind, _parse_config_dict(str(config_json_str))
+    # Legacy row: canonical_uri was "{kind}://{json_blob}".
+    canonical_uri = str(defn["canonical_uri"])
+    prefix = f"{connector_kind}://"
+    if canonical_uri.startswith(prefix):
+        return connector_kind, _parse_config_dict(canonical_uri[len(prefix):])
+    return connector_kind, {}
+
+
+def _resolve_connector_definitions(
     *,
     db: StateDB,
     collection_name: str,
     collection_row: sqlite3.Row,
-) -> tuple[str, dict[str, object]]:
-    """Resolve the connector kind and config for a collection.
+) -> list[tuple[str, dict[str, object]]]:
+    """Resolve every connector definition for a collection.
 
     Resolution order:
 
     1. Connector-definition source rows (``is_connector_definition = 1``)
-       written by ``POST /collections/{name}/sources``.  The config comes from
-       ``config_json``; rows created before migration 0005 that encoded the
-       config JSON in the canonical_uri (``kind://{json}``) are still parsed
-       for backward compatibility.
+       written by ``POST /collections/{name}/sources``.  ALL rows are returned,
+       ordered by row id, so a collection with several attached sources syncs
+       every one into a single staged revision via ``CompositeConnector``.
     2. Legacy fallback: ``connector_kind`` / ``connector_config`` keys inside
-       the collection row's ``settings_json``.
+       the collection row's ``settings_json`` (a single definition).
 
     Args:
         db:              Open StateDB instance.
@@ -280,7 +339,7 @@ def _resolve_connector_definition(
         collection_row:  The collection's DB row (for the legacy fallback).
 
     Returns:
-        Tuple of (connector_kind, connector_config).
+        A non-empty list of (connector_kind, connector_config) tuples.
 
     Raises:
         HTTPException: 422 when no connector definition can be resolved.
@@ -289,18 +348,7 @@ def _resolve_connector_definition(
         collection_name=collection_name
     )
     if definition_rows:
-        # Deterministic choice: lowest row id (first attached definition).
-        defn = definition_rows[0]
-        connector_kind = str(defn["connector_kind"])
-        config_json_str = defn["config_json"]
-        if config_json_str:
-            return connector_kind, _parse_config_dict(str(config_json_str))
-        # Legacy row: canonical_uri was "{kind}://{json_blob}".
-        canonical_uri = str(defn["canonical_uri"])
-        prefix = f"{connector_kind}://"
-        if canonical_uri.startswith(prefix):
-            return connector_kind, _parse_config_dict(canonical_uri[len(prefix):])
-        return connector_kind, {}
+        return [_definition_row_to_config(defn) for defn in definition_rows]
 
     # Legacy fallback: settings_json on the collection row.
     settings_json_str = collection_row["settings_json"]
@@ -321,7 +369,7 @@ def _resolve_connector_definition(
         if isinstance(connector_config_raw, dict)
         else {}
     )
-    return str(connector_kind_raw), connector_config
+    return [(str(connector_kind_raw), connector_config)]
 
 
 @router.post("/collections/{collection_name}/sync", status_code=202)
@@ -383,7 +431,7 @@ async def trigger_sync(
             },
         )
 
-    connector_kind, connector_config = _resolve_connector_definition(
+    definitions = _resolve_connector_definitions(
         db=db,
         collection_name=collection_name,
         collection_row=collection_row,
@@ -404,8 +452,7 @@ async def trigger_sync(
         _run_sync_background,
         collection_name=collection_name,
         job_id=job_id,
-        connector_kind=connector_kind,
-        connector_config=connector_config,
+        definitions=definitions,
         store=store,
         settings=settings,
         web_transport_factory=web_transport_factory,
