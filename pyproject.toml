@@ -58,6 +58,7 @@ dev = [
     "pytest-asyncio>=0.24",
     "httpx>=0.27",
     "httpx2>=2.7.0",  # Starlette TestClient httpx2 support for improved HTTP testing
+    "ragas>=0.4",     # RAGAS golden-set evaluation harness (Epic 06); deferred from Task 01.1
 ]
 # Server stack for the Beacon v2 rebuild.
 # This group is additive: installing without it leaves beacon_kb working unchanged.
@@ -156,6 +157,7 @@ ignore = [
 "src/beacon_kb/registry/groups.py" = ["S105"]  # S105 false-positive: TOKEN_COUNTERS is a group name string, not a password
 "src/beacon_kb/parsing/html.py" = ["ANN401"]  # Any is intentional for BeautifulSoup Tag/element params where bs4 is an optional deferred import
 "src/beacon/config.py" = ["ANN401"]  # Any is intentional in safe_dump for generic dict construction
+"src/beacon/evals/ragas_gates.py" = ["ANN401"]  # Any is intentional for the ragas LLM seam (ragas types are not importable offline)
 
 [tool.mypy]
 # No python_version pin: mypy checks against the running interpreter so the
