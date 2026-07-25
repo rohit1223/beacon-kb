@@ -165,11 +165,46 @@ class InvestigateSettings(BaseModel):
     max_iterations: int = 5
     """Maximum plan/retrieve/grade/reflect iterations before forced synthesis."""
 
+    max_llm_calls: int = 6
+    """Maximum number of LLM calls the budget ledger will permit per investigation.
+
+    Enforced structurally by ``BudgetedLlmClient`` and the ledger routing in the
+    graph: the call that would push the count above this ceiling is refused with a
+    ``BudgetError`` before the provider is contacted.
+    """
+
+    max_total_tokens: int = 32768
+    """Maximum cumulative token count (input + output) across all LLM calls.
+
+    Enforced post-hoc in two layers (token usage is only known after a provider
+    response): ``BudgetedLlmClient`` refuses the next call once recorded usage
+    reaches or exceeds this ceiling, and the graph routing layer diverts to
+    ``budget_exhausted``.  A single first call can therefore overshoot the
+    ceiling by at most one response before enforcement bites.
+    ``max_cost_usd`` is enforced through this token ceiling until Epic 06 supplies
+    per-model pricing tables that convert tokens to dollar amounts; until then the
+    token ceiling is the binding hard constraint and ``max_cost_usd`` is informational.
+    """
+
     max_cost_usd: float = 0.05
-    """Hard budget ceiling in USD; the loop stops and raises BudgetError if exceeded."""
+    """Informational USD ceiling; not enforced until Epic 06 cost accounting.
+
+    Until per-model pricing tables are available ``max_total_tokens`` is the binding
+    hard constraint.  This field is kept for forward compatibility and operator
+    visibility in safe_dump output.
+    """
 
     enable_checkpointing: bool = True
-    """Whether to persist loop state to the SQLite state DB for resume on failure."""
+    """Whether to persist loop state to a separate SQLite file for resume on failure."""
+
+    checkpoint_db_path: str = "data/investigate.db"
+    """Path to the separate SQLite file used by the LangGraph checkpointer.
+
+    Must be distinct from the main beacon state DB (``state.db_path``) so that
+    checkpoint schema migrations by langgraph-checkpoint-sqlite do not interfere
+    with the application schema.  The parent directory is created automatically when
+    checkpointing is enabled.
+    """
 
 
 class IngestSettings(BaseModel):
@@ -276,8 +311,11 @@ class BeaconSettings(BaseSettings):
             },
             "investigate": {
                 "max_iterations": self.investigate.max_iterations,
+                "max_llm_calls": self.investigate.max_llm_calls,
+                "max_total_tokens": self.investigate.max_total_tokens,
                 "max_cost_usd": self.investigate.max_cost_usd,
                 "enable_checkpointing": self.investigate.enable_checkpointing,
+                "checkpoint_db_path": self.investigate.checkpoint_db_path,
             },
             "ingest": {
                 "data_dir": self.ingest.data_dir,
