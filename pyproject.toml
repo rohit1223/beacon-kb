@@ -78,6 +78,7 @@ server = [
 ]
 
 [project.scripts]
+beacon = "beacon.cli:main"
 beacon-kb = "beacon_kb.cli:main"
 bkb = "beacon_kb.cli:main"
 
